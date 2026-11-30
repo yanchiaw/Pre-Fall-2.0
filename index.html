@@ -81,7 +81,18 @@ let busy = false;
 let lastTime = 0;
 let fps = 0;
 let animationId = null;
+let lastSendTime = 0;
+const SEND_INTERVAL = 150;
+
 function sendToMIT(data) {
+  const now = performance.now();
+
+  if (now - lastSendTime < SEND_INTERVAL) {
+    return;
+  }
+
+  lastSendTime = now;
+
   if (window.AppInventor &&
       window.AppInventor.setWebViewString) {
     window.AppInventor.setWebViewString(
@@ -165,6 +176,7 @@ async function detectPose() {
       drawSkeleton(poses[0].keypoints);
 sendToMIT({
   detected: true,
+  status: "PERSON DETECTED",
   keypoints: poses[0].keypoints.map(point => ({
     x: point.x,
     y: point.y,
