@@ -81,6 +81,14 @@ let busy = false;
 let lastTime = 0;
 let fps = 0;
 let animationId = null;
+function sendToMIT(data) {
+  if (window.AppInventor &&
+      window.AppInventor.setWebViewString) {
+    window.AppInventor.setWebViewString(
+      JSON.stringify(data)
+    );
+  }
+}
 
 const connections = [
   [0,1],[0,2],[1,3],[2,4],
@@ -155,14 +163,26 @@ async function detectPose() {
 
     if (poses.length > 0) {
       drawSkeleton(poses[0].keypoints);
-
+sendToMIT({
+  detected: true,
+  keypoints: poses[0].keypoints.map(point => ({
+    x: point.x,
+    y: point.y,
+    score: point.score
+  }))
+});
       document.getElementById("status").textContent =
         "PERSON DETECTED";
     } else {
-      document.getElementById("status").textContent =
-        "SEARCHING FOR PERSON...";
-    }
+   sendToMIT({
+  detected: false,
+  status: "NO PERSON DETECTED",
+  keypoints: []
+});
 
+document.getElementById("status").textContent =
+  "NO PERSON DETECTED";
+    }
     const now = performance.now();
     const instantFPS = 1000 / (now - lastTime);
 
