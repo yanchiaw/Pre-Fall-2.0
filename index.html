@@ -244,6 +244,53 @@ function drawSkeleton(points) {
   });
 }
 
+// =====================================
+// PRE-FALL 2.0 - KEYPOINT EXTRACTION
+// =====================================
+
+function extractKeypoints(points) {
+
+  if (!points || points.length < 17) {
+    return null;
+  }
+
+  const requiredPoints = {
+    leftShoulder: 5,
+    rightShoulder: 6,
+    leftHip: 11,
+    rightHip: 12,
+    leftKnee: 13,
+    rightKnee: 14,
+    leftAnkle: 15,
+    rightAnkle: 16
+  };
+
+  const body = {};
+
+  for (const name in requiredPoints) {
+
+    const point = points[requiredPoints[name]];
+
+    if (
+      !point ||
+      !Number.isFinite(point.x) ||
+      !Number.isFinite(point.y) ||
+      !Number.isFinite(point.score) ||
+      point.score < 0.4
+    ) {
+      return null;
+    }
+
+    body[name] = {
+      x: point.x,
+      y: point.y,
+      score: point.score
+    };
+  }
+
+  return body;
+}
+
 function stopCamera() {
   running = false;
   busy = false;
