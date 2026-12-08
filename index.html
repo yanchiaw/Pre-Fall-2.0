@@ -172,29 +172,63 @@ async function detectPose() {
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    if (poses.length > 0) {
-      drawSkeleton(poses[0].keypoints);
-sendToMIT({
-  detected: true,
-  status: "PERSON DETECTED",
-  keypoints: poses[0].keypoints.map(point => ({
-    x: point.x,
-    y: point.y,
-    score: point.score
-  }))
-});
-      document.getElementById("status").textContent =
-        "PERSON DETECTED";
-    } else {
-   sendToMIT({
-  detected: false,
-  status: "NO PERSON DETECTED",
-  keypoints: []
-});
 
-document.getElementById("status").textContent =
-  "NO PERSON DETECTED";
-    }
+if (poses.length > 0) {
+  const points = poses[0].keypoints;
+
+  // Draw the detected skeleton
+  drawSkeleton(points);
+
+  // Extract the 8 required body keypoints
+  const body = extractKeypoints(points);
+
+  if (body) {
+    // Calculate body position and angles
+    latestMetrics = calculateBodyMetrics(body);
+
+    // Calculate movement between frames
+    latestMovement = calculateMovement(latestMetrics);
+
+    document.getElementById("status").textContent =
+      "BODY ANALYSIS ACTIVE";
+
+  } else {
+    // Reset movement tracking if keypoints are unclear
+    latestMetrics = null;
+    latestMovement = null;
+    calculateMovement(null);
+
+    document.getElementById("status").textContent =
+      "BODY PARTS NOT CLEAR";
+  }
+
+  // Keep the existing MIT App Inventor data bridge
+  sendToMIT({
+    detected: true,
+    status: "PERSON DETECTED",
+    keypoints: points.map(point => ({
+      x: point.x,
+      y: point.y,
+      score: point.score
+    }))
+  });
+
+} else {
+  // No person detected: reset the movement tracking
+  latestMetrics = null;
+  latestMovement = null;
+  calculateMovement(null);
+
+  sendToMIT({
+    detected: false,
+    status: "NO PERSON DETECTED",
+    keypoints: []
+  });
+
+  document.getElementById("status").textContent =
+    "NO PERSON DETECTED";
+}
+  
     const now = performance.now();
     const instantFPS = 1000 / (now - lastTime);
 
@@ -289,6 +323,124 @@ function extractKeypoints(points) {
   }
 
   return body;
+}
+
+ // =====================================
+ // PRE-FALL 2.0 - BODY MATHEMATICS
+ // =====================================
+
+function calculateBodyMetrics(body) {
+
+  if (!body) {
+    return null;
+  }
+
+  // Calculate shoulder angle
+  const shoulderAngle =
+    Math.atan2(
+      body.rightShoulder.y - body.leftShoulder.y,
+      body.rightShoulder.x - body.leftShoulder.x
+    ) * 180 / Math.PI;
+
+  // Calculate shoulder centre
+  const shoulderCenterX =
+    (body.leftShoulder.x + body.rightShoulder.x) / 2;
+
+  const shoulderCenterY =
+    (body.leftShoulder.y + body.rightShoulder.y) / 2;
+
+  // Calculate hip centre
+  const hipCenterX =
+    (body.leftHip.x + body.rightHip.x) / 2;
+
+  const hipCenterY =
+    (body.leftHip.y + body.rightHip.y) / 2;
+
+  // Calculate torso angle relative to vertical
+  const torsoAngle =
+    Math.atan2(
+      shoulderCenterX - hipCenterX,
+      hipCenterY - shoulderCenterY
+    ) * 180 / Math.PI;
+
+  // Calculate body centre
+  const bodyCenterX = hipCenterX;
+  const bodyCenterY = hipCenterY;
+
+  // Calculate shoulder and hip widths
+  const shoulderWidth = Math.hypot(
+    body.rightShoulder.x - body.leftShoulder.x,
+    body.rightShoulder.y - body.leftShoulder.y
+  );
+
+  const hipWidth = Math.hypot(
+    body.rightHip.x - body.leftHip.x,
+    body.rightHip.y - body.leftHip.y
+  );
+
+  return {
+    shoulderAngle,
+    torsoAngle,
+    bodyCenterX,
+    bodyCenterY,
+    shoulderWidth,
+    hipWidth
+  };
+}
+
+// =====================================
+// PRE-FALL 2.0 - MOVEMENT HISTORY
+// =====================================
+
+let previousMetrics = null;
+let previousMetricsTime = null;
+let latestMetrics = null;
+let latestMovement = null;
+function calculateMovement(metrics) {
+
+  if (!metrics) {
+    previousMetrics = null;
+    previousMetricsTime = null;
+    return null;
+  }
+
+  const now = performance.now();
+
+  if (!previousMetrics || !previousMetricsTime) {
+    previousMetrics = metrics;
+    previousMetricsTime = now;
+    return null;
+  }
+
+  const elapsedTime =
+    (now - previousMetricsTime) / 1000;
+
+  if (elapsedTime <= 0) {
+    return null;
+  }
+
+  const verticalDisplacement =
+    metrics.bodyCenterY -
+    previousMetrics.bodyCenterY;
+
+  const verticalSpeed =
+    verticalDisplacement / elapsedTime;
+
+  const torsoAngleChange =
+    metrics.torsoAngle -
+    previousMetrics.torsoAngle;
+
+  const movement = {
+    verticalDisplacement,
+    verticalSpeed,
+    torsoAngleChange,
+    elapsedTime
+  };
+
+  previousMetrics = metrics;
+  previousMetricsTime = now;
+
+  return movement;
 }
 
 function stopCamera() {
