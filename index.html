@@ -242,7 +242,9 @@ latestHistory = updateMovementHistory(
 
   calculateMovement(null);
   updateCalibration(null, null);
-
+  movementHistory = [];
+  latestHistory = null;
+  
   sendToMIT({
     detected: false,
     status: "NO PERSON DETECTED",
