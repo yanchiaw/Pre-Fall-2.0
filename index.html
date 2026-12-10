@@ -145,18 +145,12 @@ async function startCamera() {
   resetAnalysisState();
 
   try {
-    document.getElementById("status").textContent = "Opening camera...";
+    document.getElementById("status").textContent =
+      "Opening camera...";
     document.getElementById("posture").textContent = "Posture: --";
 
-    // Check that this browser/WebViewer supports camera access.
-    if (!navigator.mediaDevices ||
-        typeof navigator.mediaDevices.getUserMedia !== "function") {
-      throw new Error(
-        "Camera access is unavailable. Open this page over HTTPS and check WebViewer camera permission."
-      );
-    }
-
-    // Request the camera.
+    // Restore the camera activation sequence from the previously
+    // working Pre-Fall 2.0 version.
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
@@ -166,74 +160,38 @@ async function startCamera() {
       }
     });
 
-    // Attach the metadata listener BEFORE assigning the stream.
-    await new Promise((resolve, reject) => {
-      let settled = false;
+    video.srcObject = stream;
 
-      const finish = (callback, value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(metadataTimeout);
-        video.onloadedmetadata = null;
-        video.onerror = null;
-        callback(value);
-      };
-
-      const metadataTimeout = setTimeout(() => {
-        finish(
-          reject,
-          new Error("Camera opened, but video metadata did not load. Please restart the camera.")
-        );
-      }, 10000);
-
-      video.onloadedmetadata = () => finish(resolve);
-      video.onerror = () => finish(
-        reject,
-        new Error("The camera video could not be loaded.")
-      );
-
-      video.srcObject = stream;
-
-      // Handle browsers that have already populated video metadata.
-      if (video.readyState >= 1 && video.videoWidth > 0) {
-        finish(resolve);
-      }
+    await new Promise(resolve => {
+      video.onloadedmetadata = resolve;
     });
 
     await video.play();
 
-    if (!video.videoWidth || !video.videoHeight) {
-      throw new Error("Camera started, but the video dimensions are unavailable.");
-    }
-
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
 
-    document.getElementById("status").textContent = "Loading MoveNet...";
+    document.getElementById("status").textContent =
+      "Loading MoveNet...";
 
-    // Select the TensorFlow backend before initialising TensorFlow.
-    let backendReady = await tf.setBackend("webgl");
-
-    if (!backendReady) {
-      backendReady = await tf.setBackend("cpu");
-    }
-
+    // Keep the TensorFlow initialisation order from the working version.
     await tf.ready();
-
-    if (!backendReady) {
-      throw new Error("TensorFlow could not initialise WebGL or CPU backend.");
-    }
+    await tf.setBackend("webgl");
 
     detector = await poseDetection.createDetector(
       poseDetection.SupportedModels.MoveNet,
       {
-        modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING
+        modelType:
+          poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING
       }
     );
 
     running = true;
     lastTime = performance.now();
-    document.getElementById("status").textContent = "AI ACTIVE";
+
+    document.getElementById("status").textContent =
+      "AI ACTIVE";
+
     detectPose();
 
   } catch (error) {
@@ -241,7 +199,7 @@ async function startCamera() {
       ? error.message
       : String(error);
 
-    // Clean up resources without overwriting the actual error message.
+    // Clean up resources but keep the real error visible.
     running = false;
     busy = false;
 
