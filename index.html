@@ -115,6 +115,14 @@ async function startCamera() {
     calibrationSamples = [];
     isCalibrated = false;
     lastCalibrationSampleTime = 0;
+// Reset movement data for a fresh camera session
+previousMetrics = null;
+previousMetricsTime = null;
+latestMetrics = null;
+latestMovement = null;
+movementHistory = [];
+latestHistory = null;
+   
     document.getElementById("status").textContent =
       "Opening camera...";
 
