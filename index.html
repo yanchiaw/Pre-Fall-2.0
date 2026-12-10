@@ -117,6 +117,7 @@ const ctx = canvas.getContext("2d");
 let detector = null;
 let stream = null;
 let running = false;
+let starting = false;
 let busy = false;
 let animationId = null;
 let lastTime = 0;
@@ -183,82 +184,130 @@ const connections = [
 ];
 
 async function startCamera() {
-  if (running || stream) stopCamera();
+  // Prevent double taps while Android is opening the camera or MoveNet loads.
+  if (starting || running) return;
+  starting = true;
+
+  // Fully release any stream left by an earlier start/stop cycle.
+  releaseCameraStream();
   resetAnalysisState();
 
-  try {
-    document.getElementById("status").textContent =
-      "Opening camera...";
-    document.getElementById("posture").textContent = "Posture: --";
+  const status = document.getElementById("status");
+  const posture = document.getElementById("posture");
+  const startButton = document.querySelector('button[onclick="startCamera()"]');
+  if (startButton) startButton.disabled = true;
 
-    // Restore the camera activation sequence from the previously
-    // working Pre-Fall 2.0 version.
-    stream = await navigator.mediaDevices.getUserMedia({
+  try {
+    status.textContent = "Requesting camera access...";
+    posture.textContent = "Posture: --";
+    document.getElementById("diagReason").textContent =
+      "Waiting for Android to provide the camera stream...";
+
+    if (!navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== "function") {
+      throw new Error("Camera access is unavailable in this WebView. Check HTTPS and WebViewer camera support.");
+    }
+
+    // Keep the modest 640x480 target to reduce camera startup and inference load.
+    // 'ideal' lets Android choose a compatible camera mode instead of forcing one.
+    const newStream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
         facingMode: { ideal: "environment" },
         width: { ideal: 640 },
-        height: { ideal: 480 }
+        height: { ideal: 480 },
+        frameRate: { ideal: 24, max: 30 }
       }
     });
+    stream = newStream;
 
-    video.srcObject = stream;
-
-    await new Promise(resolve => {
-      video.onloadedmetadata = resolve;
+    // Register listeners BEFORE assigning srcObject. This avoids missing a fast
+    // loadedmetadata event on WebView reloads.
+    const videoReady = new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (callback, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        video.removeEventListener("loadedmetadata", onReady);
+        video.removeEventListener("loadeddata", onReady);
+        video.removeEventListener("error", onError);
+        callback(value);
+      };
+      const onReady = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) finish(resolve);
+      };
+      const onError = () => finish(reject, new Error("The camera stream was received, but the video element could not decode it."));
+      const timer = setTimeout(() => {
+        finish(reject, new Error("Timed out waiting for camera video. Stop and restart the camera, then check WebViewer camera access."));
+      }, 12000);
+      video.addEventListener("loadedmetadata", onReady);
+      video.addEventListener("loadeddata", onReady);
+      video.addEventListener("error", onError);
+      if (video.readyState >= 2 && video.videoWidth > 0) onReady();
     });
 
+    video.pause();
+    video.srcObject = stream;
+    await videoReady;
     await video.play();
 
+    // Show the live preview as soon as the first usable video frame is ready.
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    status.textContent = "CAMERA ACTIVE — LOADING AI...";
+    document.getElementById("diagReason").textContent =
+      "Camera preview is active. Loading TensorFlow and MoveNet...";
 
-    document.getElementById("status").textContent =
-      "Loading MoveNet...";
-
-    // Keep the TensorFlow initialisation order from the working version.
+    // Initialize the AI only AFTER the camera preview is already playing.
     await tf.ready();
     await tf.setBackend("webgl");
 
     detector = await poseDetection.createDetector(
       poseDetection.SupportedModels.MoveNet,
       {
-        modelType:
-          poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING
+        modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING
       }
     );
 
     running = true;
     lastTime = performance.now();
-
-    document.getElementById("status").textContent =
-      "AI ACTIVE";
-
+    status.textContent = "AI ACTIVE";
+    document.getElementById("diagReason").textContent =
+      "Camera and MoveNet are ready. Waiting for pose frames...";
     detectPose();
 
   } catch (error) {
-    const errorMessage = error && error.message
-      ? error.message
-      : String(error);
-
-    // Clean up resources but keep the real error visible.
+    const errorMessage = error && error.message ? error.message : String(error);
     running = false;
     busy = false;
 
-    if (stream) {
-      stream.getTracks().forEach(track => track.stop());
-      stream = null;
-    }
-
     if (detector) {
-      detector.dispose();
+      try { detector.dispose(); } catch (_) {}
       detector = null;
     }
+    releaseCameraStream();
+    status.textContent = "CAMERA ERROR: " + errorMessage;
+    document.getElementById("diagReason").textContent = errorMessage;
 
-    video.srcObject = null;
-    document.getElementById("status").textContent =
-      "ERROR: " + errorMessage;
+  } finally {
+    starting = false;
+    if (startButton) startButton.disabled = false;
   }
+}
+
+function releaseCameraStream() {
+  if (stream) {
+    stream.getTracks().forEach(track => {
+      try { track.stop(); } catch (_) {}
+    });
+    stream = null;
+  }
+  try { video.pause(); } catch (_) {}
+  if (video.srcObject) video.srcObject = null;
+  // Reset the media element so a later start gets a fresh stream lifecycle.
+  try { video.load(); } catch (_) {}
 }
 
 async function detectPose() {
@@ -771,6 +820,7 @@ function handleNoPerson(now) {
 
 function stopCamera() {
   running = false;
+  starting = false;
   busy = false;
 
   if (animationId !== null) {
@@ -778,21 +828,28 @@ function stopCamera() {
     animationId = null;
   }
 
-  if (stream) {
-    stream.getTracks().forEach(track => track.stop());
-    stream = null;
-  }
+  releaseCameraStream();
 
   if (detector) {
-    detector.dispose();
+    try { detector.dispose(); } catch (_) {}
     detector = null;
   }
 
-  video.srcObject = null;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   document.getElementById("status").textContent = "CAMERA STOPPED";
   document.getElementById("posture").textContent = "Posture: --";
+  document.getElementById("diagReason").textContent =
+    "Camera stopped. Press START CAMERA to begin again.";
 }
+
+// Release the camera when the page is being closed or navigated away from.
+// This helps Android WebView make the camera available on the next launch.
+window.addEventListener("pagehide", () => {
+  running = false;
+  if (animationId !== null) cancelAnimationFrame(animationId);
+  releaseCameraStream();
+});
+
 </script>
 </body>
 </html>
