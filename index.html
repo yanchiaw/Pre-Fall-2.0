@@ -115,14 +115,18 @@ async function startCamera() {
     calibrationSamples = [];
     isCalibrated = false;
     lastCalibrationSampleTime = 0;
-// Reset movement data for a fresh camera session
-previousMetrics = null;
-previousMetricsTime = null;
-latestMetrics = null;
-latestMovement = null;
-movementHistory = [];
-latestHistory = null;
-   
+    previousMetrics = null;
+    previousMetricsTime = null;
+    latestMetrics = null;
+    latestMovement = null;
+    movementHistory = [];
+    latestHistory = null;
+    currentClassification = "WAITING";
+    fallCandidateStartTime = null;
+    recentRapidDescentTime = null;
+    instabilityStartTime = null;
+    instabilityHoldUntil = 0;
+    fallConfirmed = false;
     document.getElementById("status").textContent =
       "Opening camera...";
 
@@ -214,8 +218,19 @@ latestHistory = updateMovementHistory(
     const calibrationStatus =
       updateCalibration(latestMetrics, body);
 
-    document.getElementById("status").textContent =
-      calibrationStatus;
+    if (isCalibrated) {
+      currentClassification = classifyCondition(
+        latestMetrics,
+        latestMovement,
+        latestHistory
+      );
+      document.getElementById("status").textContent =
+        currentClassification;
+    } else {
+      currentClassification = "CALIBRATING";
+      document.getElementById("status").textContent =
+        calibrationStatus;
+    }
 
   } else {
 
@@ -226,6 +241,11 @@ latestHistory = updateMovementHistory(
     updateCalibration(null, null);
      movementHistory = [];
      latestHistory = null;
+      currentClassification = "WAITING";
+      fallCandidateStartTime = null;
+      recentRapidDescentTime = null;
+      instabilityStartTime = null;
+      instabilityHoldUntil = 0;
     
     document.getElementById("status").textContent =
       "BODY PARTS NOT CLEAR";
@@ -235,6 +255,7 @@ latestHistory = updateMovementHistory(
   sendToMIT({
     detected: true,
     status: "PERSON DETECTED",
+    classification: currentClassification,
     keypoints: points.map(point => ({
       x: point.x,
       y: point.y,
@@ -252,10 +273,16 @@ latestHistory = updateMovementHistory(
   updateCalibration(null, null);
   movementHistory = [];
   latestHistory = null;
+      currentClassification = "WAITING";
+      fallCandidateStartTime = null;
+      recentRapidDescentTime = null;
+      instabilityStartTime = null;
+      instabilityHoldUntil = 0;
   
   sendToMIT({
     detected: false,
     status: "NO PERSON DETECTED",
+    classification: "WAITING",
     keypoints: []
   });
 
@@ -374,6 +401,27 @@ let latestMovement = null;
 let movementHistory = [];
 let latestHistory = null;
 const HISTORY_WINDOW_MS = 5000;
+
+// AI CLASSIFICATION ENGINE STATE
+let currentClassification = "WAITING";
+let fallCandidateStartTime = null;
+let recentRapidDescentTime = null;
+let instabilityStartTime = null;
+let instabilityHoldUntil = 0;
+let fallConfirmed = false;
+
+// Initial prototype thresholds; validate with safe supervised testing.
+const FALL_TILT_DEGREES = 55;
+const FALL_HIP_DROP_RATIO = 0.25;
+const RAPID_DESCENT_RATIO_PER_SEC = 0.45;
+const FALL_CONFIRMATION_MS = 1200;
+const RAPID_DESCENT_MEMORY_MS = 3000;
+const INSTABILITY_TILT_DEGREES = 30;
+const INSTABILITY_HIP_RANGE = 0.30;
+const INSTABILITY_SPEED_RATIO = 0.75;
+const INSTABILITY_CONFIRMATION_MS = 400;
+const INSTABILITY_HOLD_MS = 1000;
+
   
   // PRE-FALL 2.0 - AUTOMATIC CALIBRATION
 
@@ -726,6 +774,66 @@ function updateCalibration(metrics, body) {
   isCalibrated = true;
 
   return "CALIBRATION COMPLETE";
+}
+
+// =====================================
+// PRE-FALL 2.0 - AI CLASSIFICATION ENGINE
+// =====================================
+
+function classifyCondition(metrics, movement, history) {
+  if (!isCalibrated || !metrics || !history ||
+      !baselineShoulderWidth || baselineShoulderWidth <= 0) {
+    return "CALIBRATING";
+  }
+
+  if (fallConfirmed) return "FALL";
+
+  const now = performance.now();
+  const normalizedHipDrop =
+    (metrics.bodyCenterY - baselineHipY) / baselineShoulderWidth;
+  const normalizedDownwardSpeed = movement
+    ? movement.verticalSpeed / baselineShoulderWidth
+    : 0;
+  const torsoTilt = Math.abs(metrics.torsoAngle);
+
+  if (normalizedDownwardSpeed >= RAPID_DESCENT_RATIO_PER_SEC) {
+    recentRapidDescentTime = now;
+  }
+
+  const recentRapidDescent =
+    recentRapidDescentTime !== null &&
+    now - recentRapidDescentTime <= RAPID_DESCENT_MEMORY_MS;
+
+  const fallPosture =
+    torsoTilt >= FALL_TILT_DEGREES &&
+    normalizedHipDrop >= FALL_HIP_DROP_RATIO;
+
+  if (fallPosture && recentRapidDescent) {
+    if (fallCandidateStartTime === null) fallCandidateStartTime = now;
+    if (now - fallCandidateStartTime >= FALL_CONFIRMATION_MS) {
+      fallConfirmed = true;
+      return "FALL";
+    }
+  } else {
+    fallCandidateStartTime = null;
+  }
+
+  const instabilityDetected =
+    torsoTilt >= INSTABILITY_TILT_DEGREES ||
+    history.hipMovementRange >= INSTABILITY_HIP_RANGE ||
+    history.maxVerticalSpeed >= INSTABILITY_SPEED_RATIO;
+
+  if (instabilityDetected) {
+    if (instabilityStartTime === null) instabilityStartTime = now;
+    if (now - instabilityStartTime >= INSTABILITY_CONFIRMATION_MS) {
+      instabilityHoldUntil = now + INSTABILITY_HOLD_MS;
+    }
+  } else {
+    instabilityStartTime = null;
+  }
+
+  if (now < instabilityHoldUntil) return "INSTABILITY";
+  return "NORMAL";
 }
 
 function stopCamera() {
