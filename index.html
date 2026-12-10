@@ -144,6 +144,7 @@ let pendingClassification = null;
 let pendingClassificationSince = 0;
 let fallCandidateStartTime = null;
 let fallConfirmed = false;
+let fallRecoveryStartTime = null;
 let recentRapidDescentTime = null;
 let lastStableUprightMetrics = null;
 let lastStableUprightTime = 0;
@@ -159,6 +160,7 @@ function resetAnalysisState() {
   pendingClassificationSince = 0;
   fallCandidateStartTime = null;
   fallConfirmed = false;
+  fallRecoveryStartTime = null;
   recentRapidDescentTime = null;
   lastStableUprightMetrics = null;
   lastStableUprightTime = 0;
@@ -623,11 +625,9 @@ function calculateJointAngle(a, b, c) {
 }
 
 function classifyPosture(metrics, body) {
-  const tilt = Math.abs(metrics.torsoAngle);
-
-  if (tilt >= 65) return "LYING / HORIZONTAL";
-  if (tilt >= 40) return "BENDING / LEANING";
-
+  // A bent knee is stronger evidence of sitting than torso tilt is of lying.
+  // This prevents a person leaning forward/backward while seated from being
+  // labelled as horizontal/lying.
   const leftKneeAngle = calculateJointAngle(
     body.leftHip, body.leftKnee, body.leftAnkle
   );
@@ -635,75 +635,117 @@ function classifyPosture(metrics, body) {
     body.rightHip, body.rightKnee, body.rightAnkle
   );
 
-  const availableKneeAngles = [leftKneeAngle, rightKneeAngle]
+  const kneeAngles = [leftKneeAngle, rightKneeAngle]
     .filter(angle => angle !== null);
 
-  if (availableKneeAngles.length > 0 &&
-      availableKneeAngles.some(angle => angle < 135)) {
+  const bentKneeCount = kneeAngles.filter(angle => angle < 150).length;
+
+  if (bentKneeCount >= 1) {
     return "SITTING / BENT LEGS";
   }
+
+  const tilt = Math.abs(metrics.torsoAngle);
+
+  if (tilt >= 65) return "LYING / HORIZONTAL";
+  if (tilt >= 40) return "BENDING / LEANING";
 
   if (metrics.lowerBodyVisible) return "STANDING / UPRIGHT";
   return "UPRIGHT (PARTIAL BODY)";
 }
 
 function classifyCondition(metrics, movement, now) {
-  if (fallConfirmed) return "FALL";
-
+  const posture = currentPosture || "UNCLEAR";
+  const isSeated = posture === "SITTING / BENT LEGS";
+  const isHorizontal = posture === "LYING / HORIZONTAL";
+  const isUpright = posture === "STANDING / UPRIGHT" ||
+                    posture === "UPRIGHT (PARTIAL BODY)";
   const tilt = Math.abs(metrics.torsoAngle);
-  const history = movementHistory;
-  const recent = history.filter(item => now - item.time <= 1800);
 
-  // Establish an upright reference opportunistically. It is not required
-  // to start monitoring and is not a compulsory personal calibration.
-  if (tilt < 30) {
+  // A confirmed fall remains visible until the person has clearly returned
+  // to an upright posture for a short, continuous recovery period.
+  if (fallConfirmed) {
+    if (isUpright && tilt < 35) {
+      if (fallRecoveryStartTime === null) fallRecoveryStartTime = now;
+      if (now - fallRecoveryStartTime >= 2200) {
+        fallConfirmed = false;
+        fallRecoveryStartTime = null;
+        fallCandidateStartTime = null;
+        recentRapidDescentTime = null;
+        lastStableUprightMetrics = metrics;
+        lastStableUprightTime = now;
+        return "NORMAL";
+      }
+    } else {
+      fallRecoveryStartTime = null;
+    }
+    return "FALL";
+  }
+
+  const recent = movementHistory.filter(item => now - item.time <= 1800);
+  const downwardSpeed = movement ? movement.normalizedVerticalSpeed : 0;
+  const angleChangeNow = movement ? Math.abs(movement.torsoAngleChange) : 0;
+
+  // Keep an upright reference only while the person is actually upright.
+  // Do not update it while sitting, bending or lying down.
+  if (isUpright && tilt < 35) {
     lastStableUprightMetrics = metrics;
     lastStableUprightTime = now;
   }
 
-  const downwardSpeed = movement
-    ? movement.normalizedVerticalSpeed
-    : 0;
-
-  // Screen Y increases downward. A positive normalized speed means descent.
-  if (downwardSpeed > 0.85) recentRapidDescentTime = now;
-
-  const hadRecentDescent =
-    recentRapidDescentTime !== null &&
-    now - recentRapidDescentTime <= 2500;
-
   let relativeHipDrop = 0;
-  if (lastStableUprightMetrics) {
+  if (lastStableUprightMetrics && lastStableUprightTime &&
+      now - lastStableUprightTime <= 12000) {
     relativeHipDrop =
       (metrics.hipCenterY - lastStableUprightMetrics.hipCenterY) /
       Math.max(lastStableUprightMetrics.torsoLength, 1);
   }
 
-  // Fall requires a transition from an upright reference, rapid descent,
-  // and a sustained horizontal/low posture. A still photo cannot satisfy
-  // the movement transition by itself.
-  const fallLikePosture = tilt >= 60 || relativeHipDrop >= 0.9;
-  const fallCandidate =
-    hadRecentDescent &&
-    fallLikePosture &&
-    relativeHipDrop >= 0.35;
+  // Record a fast downward movement, but do not call it a fall by itself:
+  // sitting down also creates downward hip movement.
+  if (downwardSpeed > 0.90) recentRapidDescentTime = now;
 
-  if (fallCandidate) {
+  const hadRecentDescent =
+    recentRapidDescentTime !== null &&
+    now - recentRapidDescentTime <= 1800;
+
+  const recentAngleExcursion = recent.length > 1
+    ? Math.max(...recent.map(item => item.torsoAngle)) -
+      Math.min(...recent.map(item => item.torsoAngle))
+    : 0;
+
+  // Conservative fall verification:
+  // 1) recent rapid descent from an upright reference,
+  // 2) substantial hip drop,
+  // 3) large torso rotation,
+  // 4) final posture is horizontal, not a normal seated/bent-leg posture.
+  // Static lying on a bed and leaning back in a chair therefore do not
+  // independently trigger FALL.
+  const fallTransition =
+    !isSeated &&
+    isHorizontal &&
+    hadRecentDescent &&
+    relativeHipDrop >= 0.55 &&
+    (recentAngleExcursion >= 38 || angleChangeNow >= 32);
+
+  if (fallTransition) {
     if (fallCandidateStartTime === null) fallCandidateStartTime = now;
-    if (now - fallCandidateStartTime >= FALL_CONFIRMATION_MS) {
+    if (now - fallCandidateStartTime >= 1250) {
       fallConfirmed = true;
+      fallRecoveryStartTime = null;
       return "FALL";
     }
-  } else if (!fallLikePosture || !hadRecentDescent) {
+  } else {
     fallCandidateStartTime = null;
   }
 
-  // A person already horizontal, sitting or lying down is not automatically
-  // considered unstable. Instability is based on recent dynamic changes.
-  const maxRecentAngleChange = recent.reduce(
-    (maximum, item) => Math.max(maximum, Math.abs(item.angleChange)),
-    0
-  );
+  // Ordinary sitting, cross-legged sitting, leaning while seated, and stable
+  // lying/resting are normal postures. Posture alone is never a fall.
+  if (isSeated || isHorizontal) {
+    return "NORMAL";
+  }
+
+  // Instability is reserved for unusual, dynamic movement while upright or
+  // transitioning; ordinary small adjustments and seated bending are ignored.
   const recentHipRange = recent.length > 1
     ? (Math.max(...recent.map(item => item.hipY)) -
        Math.min(...recent.map(item => item.hipY))) /
@@ -711,10 +753,15 @@ function classifyCondition(metrics, movement, now) {
     : 0;
 
   const dynamicInstability =
-    (maxRecentAngleChange >= 18 && recentHipRange >= 0.18) ||
-    (Math.abs(downwardSpeed) >= 0.75 && tilt >= 25);
+    (recentAngleExcursion >= 24 && recentHipRange >= 0.22) ||
+    (Math.abs(downwardSpeed) >= 0.95 && tilt >= 30 &&
+     !isSeated && !isHorizontal);
 
   if (dynamicInstability) return "INSTABILITY";
+
+  // Clear stale descent evidence after the transition window.
+  if (!hadRecentDescent) recentRapidDescentTime = null;
+
   return "NORMAL";
 }
 
