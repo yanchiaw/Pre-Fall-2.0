@@ -43,6 +43,26 @@ button {
 #status { color: #4BE2AC; }
 #posture { color: #A7C7FF; }
 #fps { color: #B7C4D6; }
+#diagnostics {
+  max-width: 600px;
+  margin: 16px auto;
+  padding: 14px;
+  background: #1B293B;
+  border: 1px solid #34465E;
+  border-radius: 12px;
+  text-align: left;
+  font-size: 14px;
+}
+#diagnostics h3 { margin: 0 0 10px; color: #45D6E8; text-align: center; }
+.diag-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
+.diag-item { display: flex; justify-content: space-between; gap: 8px; padding: 5px 0; border-bottom: 1px solid #34465E; }
+.diag-label { color: #B7C4D6; }
+.diag-value { font-weight: bold; text-align: right; }
+.diag-good { color: #4BE2AC; }
+.diag-bad { color: #FF8585; }
+.diag-warn { color: #FFD166; }
+#diagReason { margin: 12px 0 0; padding: 9px; background: #101827; border-radius: 7px; color: #FFD166; line-height: 1.4; }
+@media (max-width: 420px) { .diag-grid { grid-template-columns: 1fr; } }
 </style>
 </head>
 
@@ -61,6 +81,28 @@ button {
 <h3 id="status">Waiting to start...</h3>
 <p id="posture">Posture: --</p>
 <p id="fps">MoveNet Lightning | FPS: 0</p>
+
+<section id="diagnostics">
+  <h3>LIVE DIAGNOSTICS — CHECK 1 &amp; 2</h3>
+  <div class="diag-grid">
+    <div class="diag-item"><span class="diag-label">Left shoulder</span><span id="dLeftShoulder" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Right shoulder</span><span id="dRightShoulder" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Left hip</span><span id="dLeftHip" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Right hip</span><span id="dRightHip" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Left knee</span><span id="dLeftKnee" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Right knee</span><span id="dRightKnee" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Left ankle</span><span id="dLeftAnkle" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Right ankle</span><span id="dRightAnkle" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Core accepted (shoulders + hips)</span><span id="dCore" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Keypoint extraction</span><span id="dExtraction" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Shoulder centre</span><span id="dShoulderCenter" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Hip centre</span><span id="dHipCenter" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Torso length</span><span id="dTorsoLength" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Torso angle</span><span id="dTorsoAngle" class="diag-value">--</span></div>
+    <div class="diag-item"><span class="diag-label">Body metrics</span><span id="dMetrics" class="diag-value">--</span></div>
+  </div>
+  <p id="diagReason">Waiting for camera frames...</p>
+</section>
 
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@2.1.3/dist/pose-detection.min.js"></script>
@@ -233,12 +275,17 @@ async function detectPose() {
       const points = poses[0].keypoints;
       drawSkeleton(points);
 
-      // Use the best available points. A missing ankle/knee no longer
-      // invalidates the entire frame.
+      // CHECK 1: extract all eight target keypoints and report their scores.
+      // CHECK 2: calculate body metrics even when the core confidence gate
+      // fails, so the diagnostic panel can show exactly what is blocking us.
       const body = extractKeypoints(points);
+      const coreAccepted = countAcceptedCorePoints(body);
       const metrics = calculateBodyMetrics(body);
+      updateDiagnostics(points, body, coreAccepted, metrics);
 
-      if (metrics) {
+      // Keep the original classification gate: at least 3 of 4 shoulder/hip
+      // points must score >= CORE_MIN_SCORE, and torso metrics must be valid.
+      if (body && coreAccepted >= 3 && metrics) {
         const movement = calculateMovement(metrics, now);
         updateMovementHistory(metrics, movement, now);
         lastValidMetrics = metrics;
@@ -339,15 +386,70 @@ function extractKeypoints(points) {
     }
   }
 
+  // Do not discard the body object here. The diagnostic panel needs to
+  // show which points failed. Classification applies the 3-of-4 gate later.
+  return body;
+}
+
+function countAcceptedCorePoints(body) {
+  if (!body) return 0;
   const corePoints = [
     body.leftShoulder, body.rightShoulder,
     body.leftHip, body.rightHip
   ];
-  const usableCore = corePoints.filter(
+  return corePoints.filter(
     point => point && point.score >= CORE_MIN_SCORE
   ).length;
+}
 
-  return usableCore >= 3 ? body : null;
+function updateDiagnostics(points, body, coreAccepted, metrics) {
+  const pointMap = {
+    leftShoulder: 5, rightShoulder: 6,
+    leftHip: 11, rightHip: 12,
+    leftKnee: 13, rightKnee: 14,
+    leftAnkle: 15, rightAnkle: 16
+  };
+
+  function setValue(id, text, state) {
+    const element = document.getElementById(id);
+    if (!element) return;
+    element.textContent = text;
+    element.className = 'diag-value ' + (state || '');
+  }
+
+  Object.entries(pointMap).forEach(([name, index]) => {
+    const point = points && points[index];
+    const score = point && Number.isFinite(point.score) ? point.score : null;
+    const threshold = ['leftShoulder','rightShoulder','leftHip','rightHip'].includes(name)
+      ? CORE_MIN_SCORE : KEYPOINT_MIN_SCORE;
+    const accepted = !!(body && body[name] && score !== null && score >= threshold);
+    const displayName = name.charAt(0).toUpperCase() + name.slice(1);
+    setValue('d' + displayName, score === null ? 'NO SCORE' : score.toFixed(2) + (accepted ? ' ✓' : ' ✕'), accepted ? 'diag-good' : 'diag-bad');
+  });
+
+  setValue('dCore', coreAccepted + ' / 4', coreAccepted >= 3 ? 'diag-good' : 'diag-bad');
+  setValue('dExtraction', body ? 'AVAILABLE' : 'FAILED', body ? 'diag-good' : 'diag-bad');
+
+  if (metrics) {
+    setValue('dShoulderCenter', metrics.shoulderCenterX.toFixed(1) + ', ' + metrics.shoulderCenterY.toFixed(1), 'diag-good');
+    setValue('dHipCenter', metrics.hipCenterX.toFixed(1) + ', ' + metrics.hipCenterY.toFixed(1), 'diag-good');
+    setValue('dTorsoLength', metrics.torsoLength.toFixed(1) + ' px', metrics.torsoLength >= 8 ? 'diag-good' : 'diag-bad');
+    setValue('dTorsoAngle', metrics.torsoAngle.toFixed(1) + '°', 'diag-good');
+    setValue('dMetrics', 'VALID', 'diag-good');
+  } else {
+    setValue('dShoulderCenter', '--', 'diag-bad');
+    setValue('dHipCenter', '--', 'diag-bad');
+    setValue('dTorsoLength', '--', 'diag-bad');
+    setValue('dTorsoAngle', '--', 'diag-bad');
+    setValue('dMetrics', 'INVALID', 'diag-bad');
+  }
+
+  const reasons = [];
+  if (!body) reasons.push('Keypoint array unavailable.');
+  if (coreAccepted < 3) reasons.push('Confidence gate failed: need at least 3 of 4 shoulder/hip points at score ≥ ' + CORE_MIN_SCORE.toFixed(2) + '.');
+  if (!metrics) reasons.push('Body metrics failed: both a usable shoulder centre and hip centre are required, and torso length must be at least 8 pixels.');
+  if (body && coreAccepted >= 3 && metrics) reasons.push('CHECK 1 PASSED and CHECK 2 PASSED. Classification is receiving valid body metrics.');
+  document.getElementById('diagReason').textContent = reasons.join(' ');
 }
 
 function midpoint(a, b) {
@@ -631,6 +733,7 @@ function handleTrackingInterruption(now, points) {
 }
 
 function handleNoPerson(now) {
+  document.getElementById("diagReason").textContent = "MoveNet did not return a person pose in this frame. Move fully into camera view; the last keypoint readings remain visible for reference.";
   const interruptionDuration = lastValidTime ? now - lastValidTime : Infinity;
 
   if (interruptionDuration <= TRACKING_GRACE_MS && lastValidMetrics) {
