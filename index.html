@@ -110,6 +110,11 @@ const connections = [
 
 async function startCamera() {
   try {
+       baselineHipY = null;
+    baselineShoulderWidth = null;
+    calibrationSamples = [];
+    isCalibrated = false;
+    lastCalibrationSampleTime = 0;
     document.getElementById("status").textContent =
       "Opening camera...";
 
@@ -173,36 +178,52 @@ async function detectPose() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
 
+
 if (poses.length > 0) {
   const points = poses[0].keypoints;
 
-  // Draw the detected skeleton
+  // Draw detected skeleton
   drawSkeleton(points);
 
-  // Extract the 8 required body keypoints
+  // Extract body keypoints
   const body = extractKeypoints(points);
 
   if (body) {
-    // Calculate body position and angles
+
+    // Calculate body measurements
     latestMetrics = calculateBodyMetrics(body);
 
-    // Calculate movement between frames
+    // Calculate movement
     latestMovement = calculateMovement(latestMetrics);
 
+// Update movement history
+latestHistory = updateMovementHistory(
+  latestMetrics,
+  latestMovement
+);
+  
+// Automatic calibration
+    const calibrationStatus =
+      updateCalibration(latestMetrics, body);
+
     document.getElementById("status").textContent =
-      "BODY ANALYSIS ACTIVE";
+      calibrationStatus;
 
   } else {
-    // Reset movement tracking if keypoints are unclear
+
     latestMetrics = null;
     latestMovement = null;
-    calculateMovement(null);
 
+    calculateMovement(null);
+    updateCalibration(null, null);
+     movementHistory = [];
+     latestHistory = null;
+    
     document.getElementById("status").textContent =
       "BODY PARTS NOT CLEAR";
   }
 
-  // Keep the existing MIT App Inventor data bridge
+  // MIT App Inventor bridge
   sendToMIT({
     detected: true,
     status: "PERSON DETECTED",
@@ -214,10 +235,13 @@ if (poses.length > 0) {
   });
 
 } else {
-  // No person detected: reset the movement tracking
+
+  // No person detected
   latestMetrics = null;
   latestMovement = null;
+
   calculateMovement(null);
+  updateCalibration(null, null);
 
   sendToMIT({
     detected: false,
@@ -325,10 +349,32 @@ function extractKeypoints(points) {
   return body;
 }
 
- // =====================================
+  
+// =====================================
+// PRE-FALL 2.0 - MOVEMENT HISTORY
+// =====================================
+
+let previousMetrics = null;
+let previousMetricsTime = null;
+let latestMetrics = null;
+let latestMovement = null;
+
+  // PRE-FALL 2.0 - MOVEMENT HISTORY DATA
+
+let movementHistory = [];
+let latestHistory = null;
+const HISTORY_WINDOW_MS = 5000;
+  
+  // PRE-FALL 2.0 - AUTOMATIC CALIBRATION
+
+let baselineHipY = null;
+let baselineShoulderWidth = null;
+let calibrationSamples = [];
+let isCalibrated = false;
+
+   // =====================================
  // PRE-FALL 2.0 - BODY MATHEMATICS
  // =====================================
-
 function calculateBodyMetrics(body) {
 
   if (!body) {
@@ -356,7 +402,21 @@ function calculateBodyMetrics(body) {
   const hipCenterY =
     (body.leftHip.y + body.rightHip.y) / 2;
 
-  // Calculate torso angle relative to vertical
+  // Calculate knee centre
+  const kneeCenterX =
+    (body.leftKnee.x + body.rightKnee.x) / 2;
+
+  const kneeCenterY =
+    (body.leftKnee.y + body.rightKnee.y) / 2;
+
+  // Calculate ankle centre
+  const ankleCenterX =
+    (body.leftAnkle.x + body.rightAnkle.x) / 2;
+
+  const ankleCenterY =
+    (body.leftAnkle.y + body.rightAnkle.y) / 2;
+
+  // Calculate torso angle
   const torsoAngle =
     Math.atan2(
       shoulderCenterX - hipCenterX,
@@ -378,24 +438,33 @@ function calculateBodyMetrics(body) {
     body.rightHip.y - body.leftHip.y
   );
 
+  // Calculate leg measurements
+  const hipToAnkleDistance = Math.hypot(
+    ankleCenterX - hipCenterX,
+    ankleCenterY - hipCenterY
+  );
+
+  const shoulderToAnkleDistance = Math.hypot(
+    ankleCenterX - shoulderCenterX,
+    ankleCenterY - shoulderCenterY
+  );
+
   return {
     shoulderAngle,
     torsoAngle,
     bodyCenterX,
     bodyCenterY,
     shoulderWidth,
-    hipWidth
+    hipWidth,
+    kneeCenterX,
+    kneeCenterY,
+    ankleCenterX,
+    ankleCenterY,
+    hipToAnkleDistance,
+    shoulderToAnkleDistance
   };
 }
 
-// =====================================
-// PRE-FALL 2.0 - MOVEMENT HISTORY
-// =====================================
-
-let previousMetrics = null;
-let previousMetricsTime = null;
-let latestMetrics = null;
-let latestMovement = null;
 function calculateMovement(metrics) {
 
   if (!metrics) {
@@ -403,7 +472,6 @@ function calculateMovement(metrics) {
     previousMetricsTime = null;
     return null;
   }
-
   const now = performance.now();
 
   if (!previousMetrics || !previousMetricsTime) {
@@ -411,25 +479,21 @@ function calculateMovement(metrics) {
     previousMetricsTime = now;
     return null;
   }
-
   const elapsedTime =
     (now - previousMetricsTime) / 1000;
 
   if (elapsedTime <= 0) {
     return null;
   }
-
   const verticalDisplacement =
     metrics.bodyCenterY -
     previousMetrics.bodyCenterY;
 
   const verticalSpeed =
     verticalDisplacement / elapsedTime;
-
   const torsoAngleChange =
     metrics.torsoAngle -
     previousMetrics.torsoAngle;
-
   const movement = {
     verticalDisplacement,
     verticalSpeed,
@@ -441,6 +505,217 @@ function calculateMovement(metrics) {
   previousMetricsTime = now;
 
   return movement;
+}
+
+  
+// =====================================
+// PRE-FALL 2.0 - MOVEMENT HISTORY ENGINE
+// =====================================
+
+function updateMovementHistory(metrics, movement) {
+
+  if (!metrics || metrics.shoulderWidth <= 0) {
+    return null;
+  }
+  const now = performance.now();
+
+  // Normalize measurements using shoulder width
+  const sample = {
+    time: now,
+
+    normalizedHipY:
+      metrics.bodyCenterY / metrics.shoulderWidth,
+
+    torsoAngle:
+      metrics.torsoAngle,
+
+    normalizedVerticalSpeed:
+      movement
+        ? movement.verticalSpeed / metrics.shoulderWidth
+        : 0,
+
+    torsoAngleChange:
+      movement
+        ? movement.torsoAngleChange
+        : 0
+  };
+
+  // Store the latest movement sample
+  movementHistory.push(sample);
+
+  // Retain only the latest five seconds
+  movementHistory = movementHistory.filter(
+    item => now - item.time <= HISTORY_WINDOW_MS
+  );
+
+  // Calculate history measurements
+  const hipPositions = movementHistory.map(
+    item => item.normalizedHipY
+  );
+
+  const torsoAngles = movementHistory.map(
+    item => item.torsoAngle
+  );
+
+  const verticalSpeeds = movementHistory.map(
+    item => Math.abs(item.normalizedVerticalSpeed)
+  );
+
+  const torsoAngleChanges = movementHistory.map(
+    item => Math.abs(item.torsoAngleChange)
+  );
+
+  const hipMovementRange =
+    Math.max(...hipPositions) -
+    Math.min(...hipPositions);
+
+  const torsoAngleRange =
+    Math.max(...torsoAngles) -
+    Math.min(...torsoAngles);
+
+  const maxVerticalSpeed =
+    Math.max(...verticalSpeeds);
+
+  const maxTorsoAngleChange =
+    Math.max(...torsoAngleChanges);
+
+  latestHistory = {
+    sampleCount: movementHistory.length,
+    windowDuration: HISTORY_WINDOW_MS / 1000,
+    hipMovementRange,
+    torsoAngleRange,
+    maxVerticalSpeed,
+    maxTorsoAngleChange
+  };
+
+  return latestHistory;
+}
+
+// =====================================
+// PRE-FALL 2.0 - AUTOMATIC CALIBRATION
+// =====================================
+
+let lastCalibrationSampleTime = 0;
+
+function calculateJointAngle(a, b, c) {
+
+  const radians = Math.atan2(
+    c.y - b.y,
+    c.x - b.x
+  ) - Math.atan2(
+    a.y - b.y,
+    a.x - b.x
+  );
+
+  let angle = Math.abs(radians * 180 / Math.PI);
+
+  if (angle > 180) {
+    angle = 360 - angle;
+  }
+
+  return angle;
+}
+
+function updateCalibration(metrics, body) {
+
+  if (isCalibrated) {
+    return "CALIBRATED";
+  }
+
+  if (!metrics || !body) {
+    calibrationSamples = [];
+    lastCalibrationSampleTime = 0;
+    return "WAITING FOR CLEAR BODY";
+  }
+
+  // Check whether the person is standing upright
+  const leftKneeAngle = calculateJointAngle(
+    body.leftHip,
+    body.leftKnee,
+    body.leftAnkle
+  );
+
+  const rightKneeAngle = calculateJointAngle(
+    body.rightHip,
+    body.rightKnee,
+    body.rightAnkle
+  );
+
+  const upright =
+    Math.abs(metrics.torsoAngle) <= 25 &&
+    leftKneeAngle >= 145 &&
+    rightKneeAngle >= 145;
+
+  if (!upright) {
+    calibrationSamples = [];
+    lastCalibrationSampleTime = 0;
+    return "PLEASE STAND UPRIGHT";
+  }
+
+  // Collect samples every 100 milliseconds
+  const now = performance.now();
+
+  if (now - lastCalibrationSampleTime >= 100) {
+
+    calibrationSamples.push({
+      hipY: metrics.bodyCenterY,
+      shoulderWidth: metrics.shoulderWidth,
+      time: now
+    });
+
+    lastCalibrationSampleTime = now;
+  }
+
+  // Keep only the latest 2.5 seconds
+  calibrationSamples = calibrationSamples.filter(
+    sample => now - sample.time <= 2500
+  );
+
+  if (calibrationSamples.length < 15) {
+    return "CALIBRATING... " +
+      calibrationSamples.length + "/15";
+  }
+
+  // Calculate measurement ranges
+  const hipValues = calibrationSamples.map(
+    sample => sample.hipY
+  );
+
+  const shoulderValues = calibrationSamples.map(
+    sample => sample.shoulderWidth
+  );
+
+  const hipRange =
+    Math.max(...hipValues) - Math.min(...hipValues);
+
+  const shoulderRange =
+    Math.max(...shoulderValues) -
+    Math.min(...shoulderValues);
+
+  const averageShoulderWidth =
+    shoulderValues.reduce((sum, value) => sum + value, 0) /
+    shoulderValues.length;
+
+  // Check that the person remains reasonably stable
+  const stable =
+    averageShoulderWidth > 0 &&
+    hipRange <= averageShoulderWidth * 0.15 &&
+    shoulderRange <= averageShoulderWidth * 0.15;
+
+  if (!stable) {
+    return "KEEP STILL - CALIBRATING";
+  }
+
+  // Establish the initial personal baseline
+  baselineHipY =
+    hipValues.reduce((sum, value) => sum + value, 0) /
+    hipValues.length;
+
+  baselineShoulderWidth = averageShoulderWidth;
+
+  isCalibrated = true;
+
+  return "CALIBRATION COMPLETE";
 }
 
 function stopCamera() {
