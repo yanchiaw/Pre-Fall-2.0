@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -11,10 +11,12 @@ body {
   padding: 15px;
   background: #101827;
   color: white;
-  font-family: Arial, sans-serif;
+  font-family: Arial;
   text-align: center;
 }
+
 h2 { color: #45D6E8; }
+
 #cameraBox {
   position: relative;
   width: 100%;
@@ -25,6 +27,7 @@ h2 { color: #45D6E8; }
   overflow: hidden;
   border-radius: 12px;
 }
+
 video, canvas {
   position: absolute;
   width: 100%;
@@ -32,6 +35,7 @@ video, canvas {
   inset: 0;
   object-fit: contain;
 }
+
 button {
   padding: 13px 20px;
   margin: 5px;
@@ -40,13 +44,13 @@ button {
   border: 0;
   border-radius: 8px;
 }
+
 #status { color: #4BE2AC; }
-#posture { color: #A7C7FF; }
-#fps { color: #B7C4D6; }
 </style>
 </head>
 
 <body>
+
 <h2>Pre-Fall 2.0</h2>
 <p>MoveNet AI Body Monitoring</p>
 
@@ -59,15 +63,12 @@ button {
 </div>
 
 <h3 id="status">Waiting to start...</h3>
-<p id="posture">Posture: --</p>
 <p id="fps">MoveNet Lightning | FPS: 0</p>
 
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@2.1.3/dist/pose-detection.min.js"></script>
 
 <script>
-"use strict";
-
 const video = document.getElementById("video");
 const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
@@ -76,60 +77,26 @@ let detector = null;
 let stream = null;
 let running = false;
 let busy = false;
-let animationId = null;
 let lastTime = 0;
 let fps = 0;
+let animationId = null;
 let lastSendTime = 0;
 const SEND_INTERVAL = 150;
 
-// Tracking and classification settings
-const KEYPOINT_MIN_SCORE = 0.25;
-const CORE_MIN_SCORE = 0.30;
-const TRACKING_GRACE_MS = 1200;
-const HISTORY_WINDOW_MS = 3500;
-const CLASSIFICATION_HOLD_MS = 650;
-const FALL_CONFIRMATION_MS = 1000;
-const FALL_RECOVERY_TILT_DEGREES = 35;
-
-// State
-let lastValidMetrics = null;
-let lastValidTime = 0;
-let movementHistory = [];
-let currentClassification = "WAITING";
-let currentPosture = "UNCLEAR";
-let pendingClassification = null;
-let pendingClassificationSince = 0;
-let fallCandidateStartTime = null;
-let fallConfirmed = false;
-let recentRapidDescentTime = null;
-let lastStableUprightMetrics = null;
-let lastStableUprightTime = 0;
-let lastSentPayload = null;
-
-function resetAnalysisState() {
-  lastValidMetrics = null;
-  lastValidTime = 0;
-  movementHistory = [];
-  currentClassification = "WAITING";
-  currentPosture = "UNCLEAR";
-  pendingClassification = null;
-  pendingClassificationSince = 0;
-  fallCandidateStartTime = null;
-  fallConfirmed = false;
-  recentRapidDescentTime = null;
-  lastStableUprightMetrics = null;
-  lastStableUprightTime = 0;
-  lastSendPayload = null;
-}
-
-function sendToMIT(data, force = false) {
+function sendToMIT(data) {
   const now = performance.now();
-  if (!force && now - lastSendTime < SEND_INTERVAL) return;
+
+  if (now - lastSendTime < SEND_INTERVAL) {
+    return;
+  }
+
   lastSendTime = now;
 
   if (window.AppInventor &&
-      typeof window.AppInventor.setWebViewString === "function") {
-    window.AppInventor.setWebViewString(JSON.stringify(data));
+      window.AppInventor.setWebViewString) {
+    window.AppInventor.setWebViewString(
+      JSON.stringify(data)
+    );
   }
 }
 
@@ -141,16 +108,23 @@ const connections = [
 ];
 
 async function startCamera() {
-  if (running || stream) stopCamera();
-  resetAnalysisState();
-
   try {
+       baselineHipY = null;
+    baselineShoulderWidth = null;
+    calibrationSamples = [];
+    isCalibrated = false;
+    lastCalibrationSampleTime = 0;
+// Reset movement data for a fresh camera session
+previousMetrics = null;
+previousMetricsTime = null;
+latestMetrics = null;
+latestMovement = null;
+movementHistory = [];
+latestHistory = null;
+   
     document.getElementById("status").textContent =
       "Opening camera...";
-    document.getElementById("posture").textContent = "Posture: --";
 
-    // Restore the camera activation sequence from the previously
-    // working Pre-Fall 2.0 version.
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
@@ -174,7 +148,6 @@ async function startCamera() {
     document.getElementById("status").textContent =
       "Loading MoveNet...";
 
-    // Keep the TensorFlow initialisation order from the working version.
     await tf.ready();
     await tf.setBackend("webgl");
 
@@ -195,93 +168,121 @@ async function startCamera() {
     detectPose();
 
   } catch (error) {
-    const errorMessage = error && error.message
-      ? error.message
-      : String(error);
-
-    // Clean up resources but keep the real error visible.
-    running = false;
-    busy = false;
-
-    if (stream) {
-      stream.getTracks().forEach(track => track.stop());
-      stream = null;
-    }
-
-    if (detector) {
-      detector.dispose();
-      detector = null;
-    }
-
-    video.srcObject = null;
     document.getElementById("status").textContent =
-      "ERROR: " + errorMessage;
+      "ERROR: " + error.message;
+    stopCamera();
   }
 }
 
 async function detectPose() {
   if (!running || busy) return;
+
   busy = true;
 
   try {
     const poses = await detector.estimatePoses(video);
+
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+
+
+if (poses.length > 0) {
+  const points = poses[0].keypoints;
+
+  // Draw detected skeleton
+  drawSkeleton(points);
+
+  // Extract body keypoints
+  const body = extractKeypoints(points);
+
+  if (body) {
+
+    // Calculate body measurements
+    latestMetrics = calculateBodyMetrics(body);
+
+    // Calculate movement
+    latestMovement = calculateMovement(latestMetrics);
+
+// Update movement history
+latestHistory = updateMovementHistory(
+  latestMetrics,
+  latestMovement
+);
+  
+// Automatic calibration
+    const calibrationStatus =
+      updateCalibration(latestMetrics, body);
+
+    document.getElementById("status").textContent =
+      calibrationStatus;
+
+  } else {
+
+    latestMetrics = null;
+    latestMovement = null;
+
+    calculateMovement(null);
+    updateCalibration(null, null);
+     movementHistory = [];
+     latestHistory = null;
+    
+    document.getElementById("status").textContent =
+      "BODY PARTS NOT CLEAR";
+  }
+
+  // MIT App Inventor bridge
+  sendToMIT({
+    detected: true,
+    status: "PERSON DETECTED",
+    keypoints: points.map(point => ({
+      x: point.x,
+      y: point.y,
+      score: point.score
+    }))
+  });
+
+} else {
+
+  // No person detected
+  latestMetrics = null;
+  latestMovement = null;
+
+  calculateMovement(null);
+  updateCalibration(null, null);
+  movementHistory = [];
+  latestHistory = null;
+  
+  sendToMIT({
+    detected: false,
+    status: "NO PERSON DETECTED",
+    keypoints: []
+  });
+
+  document.getElementById("status").textContent =
+    "NO PERSON DETECTED";
+}
+  
     const now = performance.now();
+    const instantFPS = 1000 / (now - lastTime);
 
-    if (poses.length > 0 && poses[0].keypoints) {
-      const points = poses[0].keypoints;
-      drawSkeleton(points);
+    fps = fps === 0 ? instantFPS :
+      fps * 0.8 + instantFPS * 0.2;
 
-      // Use the best available points. A missing ankle/knee no longer
-      // invalidates the entire frame.
-      const body = extractKeypoints(points);
-      const metrics = calculateBodyMetrics(body);
-
-      if (metrics) {
-        const movement = calculateMovement(metrics, now);
-        updateMovementHistory(metrics, movement, now);
-        lastValidMetrics = metrics;
-        lastValidTime = now;
-
-        currentPosture = classifyPosture(metrics, body);
-        const classification = classifyCondition(metrics, movement, now);
-        currentClassification = smoothClassification(classification, now);
-
-        document.getElementById("status").textContent = currentClassification;
-        document.getElementById("posture").textContent = "Posture: " + currentPosture;
-
-        sendToMIT({
-          detected: true,
-          status: "PERSON DETECTED",
-          classification: currentClassification,
-          posture: currentPosture,
-          tracking: "TRACKING",
-          keypoints: points.map(point => ({
-            x: Number.isFinite(point.x) ? point.x : 0,
-            y: Number.isFinite(point.y) ? point.y : 0,
-            score: Number.isFinite(point.score) ? point.score : 0
-          }))
-        });
-      } else {
-        handleTrackingInterruption(now, points);
-      }
-    } else {
-      handleNoPerson(now);
-    }
-
-    const instantFPS = 1000 / Math.max(1, now - lastTime);
-    fps = fps === 0 ? instantFPS : fps * 0.8 + instantFPS * 0.2;
     lastTime = now;
+
     document.getElementById("fps").textContent =
       "MoveNet Lightning | FPS: " + fps.toFixed(1);
 
   } catch (error) {
-    document.getElementById("status").textContent = "AI ERROR: " + error.message;
+    document.getElementById("status").textContent =
+      "AI ERROR: " + error.message;
   }
 
   busy = false;
-  if (running) animationId = requestAnimationFrame(detectPose);
+
+  if (running) {
+    animationId = requestAnimationFrame(detectPose);
+  }
 }
 
 function drawSkeleton(points) {
@@ -291,7 +292,8 @@ function drawSkeleton(points) {
   connections.forEach(pair => {
     const a = points[pair[0]];
     const b = points[pair[1]];
-    if (a && b && a.score > KEYPOINT_MIN_SCORE && b.score > KEYPOINT_MIN_SCORE) {
+
+    if (a && b && a.score > 0.3 && b.score > 0.3) {
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
       ctx.lineTo(b.x, b.y);
@@ -300,7 +302,7 @@ function drawSkeleton(points) {
   });
 
   points.forEach(point => {
-    if (point && point.score > KEYPOINT_MIN_SCORE) {
+    if (point.score > 0.3) {
       ctx.beginPath();
       ctx.arc(point.x, point.y, 5, 0, Math.PI * 2);
       ctx.fillStyle = "#FFEB3B";
@@ -309,12 +311,17 @@ function drawSkeleton(points) {
   });
 }
 
-// Return available keypoints instead of rejecting a frame because one point
-// (often an ankle) is temporarily obscured.
-function extractKeypoints(points) {
-  if (!points || points.length < 17) return null;
+// =====================================
+// PRE-FALL 2.0 - KEYPOINT EXTRACTION
+// =====================================
 
-  const indices = {
+function extractKeypoints(points) {
+
+  if (!points || points.length < 17) {
+    return null;
+  }
+
+  const requiredPoints = {
     leftShoulder: 5,
     rightShoulder: 6,
     leftHip: 11,
@@ -326,351 +333,405 @@ function extractKeypoints(points) {
   };
 
   const body = {};
-  for (const [name, index] of Object.entries(indices)) {
-    const point = points[index];
-    if (point &&
-        Number.isFinite(point.x) &&
-        Number.isFinite(point.y) &&
-        Number.isFinite(point.score) &&
-        point.score >= KEYPOINT_MIN_SCORE) {
-      body[name] = { x: point.x, y: point.y, score: point.score };
-    } else {
-      body[name] = null;
+
+  for (const name in requiredPoints) {
+
+    const point = points[requiredPoints[name]];
+
+    if (
+      !point ||
+      !Number.isFinite(point.x) ||
+      !Number.isFinite(point.y) ||
+      !Number.isFinite(point.score) ||
+      point.score < 0.4
+    ) {
+      return null;
     }
+
+    body[name] = {
+      x: point.x,
+      y: point.y,
+      score: point.score
+    };
   }
 
-  const corePoints = [
-    body.leftShoulder, body.rightShoulder,
-    body.leftHip, body.rightHip
-  ];
-  const usableCore = corePoints.filter(
-    point => point && point.score >= CORE_MIN_SCORE
-  ).length;
-
-  return usableCore >= 3 ? body : null;
+  return body;
 }
 
-function midpoint(a, b) {
-  if (a && b) {
-    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-  }
-  return a || b || null;
-}
+  
+// =====================================
+// PRE-FALL 2.0 - MOVEMENT HISTORY
+// =====================================
 
+let previousMetrics = null;
+let previousMetricsTime = null;
+let latestMetrics = null;
+let latestMovement = null;
+
+  // PRE-FALL 2.0 - MOVEMENT HISTORY DATA
+
+let movementHistory = [];
+let latestHistory = null;
+const HISTORY_WINDOW_MS = 5000;
+  
+  // PRE-FALL 2.0 - AUTOMATIC CALIBRATION
+
+let baselineHipY = null;
+let baselineShoulderWidth = null;
+let calibrationSamples = [];
+let isCalibrated = false;
+
+   // =====================================
+ // PRE-FALL 2.0 - BODY MATHEMATICS
+ // =====================================
 function calculateBodyMetrics(body) {
-  if (!body) return null;
 
-  const shoulderCenter = midpoint(body.leftShoulder, body.rightShoulder);
-  const hipCenter = midpoint(body.leftHip, body.rightHip);
-  if (!shoulderCenter || !hipCenter) return null;
+  if (!body) {
+    return null;
+  }
 
-  const torsoLength = Math.hypot(
-    shoulderCenter.x - hipCenter.x,
-    shoulderCenter.y - hipCenter.y
+  // Calculate shoulder angle
+  const shoulderAngle =
+    Math.atan2(
+      body.rightShoulder.y - body.leftShoulder.y,
+      body.rightShoulder.x - body.leftShoulder.x
+    ) * 180 / Math.PI;
+
+  // Calculate shoulder centre
+  const shoulderCenterX =
+    (body.leftShoulder.x + body.rightShoulder.x) / 2;
+
+  const shoulderCenterY =
+    (body.leftShoulder.y + body.rightShoulder.y) / 2;
+
+  // Calculate hip centre
+  const hipCenterX =
+    (body.leftHip.x + body.rightHip.x) / 2;
+
+  const hipCenterY =
+    (body.leftHip.y + body.rightHip.y) / 2;
+
+  // Calculate knee centre
+  const kneeCenterX =
+    (body.leftKnee.x + body.rightKnee.x) / 2;
+
+  const kneeCenterY =
+    (body.leftKnee.y + body.rightKnee.y) / 2;
+
+  // Calculate ankle centre
+  const ankleCenterX =
+    (body.leftAnkle.x + body.rightAnkle.x) / 2;
+
+  const ankleCenterY =
+    (body.leftAnkle.y + body.rightAnkle.y) / 2;
+
+  // Calculate torso angle
+  const torsoAngle =
+    Math.atan2(
+      shoulderCenterX - hipCenterX,
+      hipCenterY - shoulderCenterY
+    ) * 180 / Math.PI;
+
+  // Calculate body centre
+  const bodyCenterX = hipCenterX;
+  const bodyCenterY = hipCenterY;
+
+  // Calculate shoulder and hip widths
+  const shoulderWidth = Math.hypot(
+    body.rightShoulder.x - body.leftShoulder.x,
+    body.rightShoulder.y - body.leftShoulder.y
   );
-  if (!Number.isFinite(torsoLength) || torsoLength < 8) return null;
 
-  // Angle relative to vertical. Absolute value is used for tilt magnitude.
-  const torsoAngle = Math.atan2(
-    shoulderCenter.x - hipCenter.x,
-    hipCenter.y - shoulderCenter.y
-  ) * 180 / Math.PI;
+  const hipWidth = Math.hypot(
+    body.rightHip.x - body.leftHip.x,
+    body.rightHip.y - body.leftHip.y
+  );
 
-  const shoulderWidth = body.leftShoulder && body.rightShoulder
-    ? Math.hypot(
-        body.rightShoulder.x - body.leftShoulder.x,
-        body.rightShoulder.y - body.leftShoulder.y
-      )
-    : torsoLength * 0.8;
+  // Calculate leg measurements
+  const hipToAnkleDistance = Math.hypot(
+    ankleCenterX - hipCenterX,
+    ankleCenterY - hipCenterY
+  );
 
-  const kneeCenter = midpoint(body.leftKnee, body.rightKnee);
-  const ankleCenter = midpoint(body.leftAnkle, body.rightAnkle);
+  const shoulderToAnkleDistance = Math.hypot(
+    ankleCenterX - shoulderCenterX,
+    ankleCenterY - shoulderCenterY
+  );
 
   return {
-    shoulderCenterX: shoulderCenter.x,
-    shoulderCenterY: shoulderCenter.y,
-    hipCenterX: hipCenter.x,
-    hipCenterY: hipCenter.y,
-    torsoLength,
+    shoulderAngle,
     torsoAngle,
+    bodyCenterX,
+    bodyCenterY,
     shoulderWidth,
-    kneeCenterX: kneeCenter ? kneeCenter.x : null,
-    kneeCenterY: kneeCenter ? kneeCenter.y : null,
-    ankleCenterX: ankleCenter ? ankleCenter.x : null,
-    ankleCenterY: ankleCenter ? ankleCenter.y : null,
-    lowerBodyVisible: !!(kneeCenter && ankleCenter)
+    hipWidth,
+    kneeCenterX,
+    kneeCenterY,
+    ankleCenterX,
+    ankleCenterY,
+    hipToAnkleDistance,
+    shoulderToAnkleDistance
   };
 }
 
-function calculateMovement(metrics, now) {
-  if (!metrics) return null;
+function calculateMovement(metrics) {
 
-  if (!lastValidMetrics || !lastValidTime) {
-    return {
-      verticalSpeed: 0,
-      horizontalSpeed: 0,
-      torsoAngleChange: 0,
-      elapsedTime: 0,
-      normalizedVerticalSpeed: 0,
-      normalizedHorizontalSpeed: 0
-    };
+  if (!metrics) {
+    previousMetrics = null;
+    previousMetricsTime = null;
+    return null;
   }
+  const now = performance.now();
 
-  const elapsedTime = (now - lastValidTime) / 1000;
-  if (elapsedTime <= 0 || elapsedTime > 1.5) {
-    return {
-      verticalSpeed: 0,
-      horizontalSpeed: 0,
-      torsoAngleChange: 0,
-      elapsedTime,
-      normalizedVerticalSpeed: 0,
-      normalizedHorizontalSpeed: 0
-    };
+  if (!previousMetrics || !previousMetricsTime) {
+    previousMetrics = metrics;
+    previousMetricsTime = now;
+    return null;
   }
+  const elapsedTime =
+    (now - previousMetricsTime) / 1000;
+
+  if (elapsedTime <= 0) {
+    return null;
+  }
+  const verticalDisplacement =
+    metrics.bodyCenterY -
+    previousMetrics.bodyCenterY;
 
   const verticalSpeed =
-    (metrics.hipCenterY - lastValidMetrics.hipCenterY) / elapsedTime;
-  const horizontalSpeed =
-    (metrics.hipCenterX - lastValidMetrics.hipCenterX) / elapsedTime;
+    verticalDisplacement / elapsedTime;
   const torsoAngleChange =
-    metrics.torsoAngle - lastValidMetrics.torsoAngle;
-
-  const scale = Math.max(metrics.torsoLength, 1);
-  return {
+    metrics.torsoAngle -
+    previousMetrics.torsoAngle;
+  const movement = {
+    verticalDisplacement,
     verticalSpeed,
-    horizontalSpeed,
     torsoAngleChange,
-    elapsedTime,
-    normalizedVerticalSpeed: verticalSpeed / scale,
-    normalizedHorizontalSpeed: horizontalSpeed / scale
+    elapsedTime
   };
+
+  previousMetrics = metrics;
+  previousMetricsTime = now;
+
+  return movement;
 }
 
-function updateMovementHistory(metrics, movement, now) {
-  movementHistory.push({
-    time: now,
-    hipY: metrics.hipCenterY,
-    hipX: metrics.hipCenterX,
-    torsoAngle: metrics.torsoAngle,
-    torsoLength: metrics.torsoLength,
-    verticalSpeed: movement ? movement.normalizedVerticalSpeed : 0,
-    angleChange: movement ? movement.torsoAngleChange : 0
-  });
+  
+// =====================================
+// PRE-FALL 2.0 - MOVEMENT HISTORY ENGINE
+// =====================================
 
+function updateMovementHistory(metrics, movement) {
+
+  if (!metrics || metrics.shoulderWidth <= 0) {
+    return null;
+  }
+  const now = performance.now();
+
+  // Normalize measurements using shoulder width
+  const sample = {
+    time: now,
+
+    normalizedHipY:
+      metrics.bodyCenterY / metrics.shoulderWidth,
+
+    torsoAngle:
+      metrics.torsoAngle,
+
+    normalizedVerticalSpeed:
+      movement
+        ? movement.verticalSpeed / metrics.shoulderWidth
+        : 0,
+
+    torsoAngleChange:
+      movement
+        ? movement.torsoAngleChange
+        : 0
+  };
+
+  // Store the latest movement sample
+  movementHistory.push(sample);
+
+  // Retain only the latest five seconds
   movementHistory = movementHistory.filter(
     item => now - item.time <= HISTORY_WINDOW_MS
   );
+
+  // Calculate history measurements
+  const hipPositions = movementHistory.map(
+    item => item.normalizedHipY
+  );
+
+  const torsoAngles = movementHistory.map(
+    item => item.torsoAngle
+  );
+
+  const verticalSpeeds = movementHistory.map(
+    item => Math.abs(item.normalizedVerticalSpeed)
+  );
+
+  const torsoAngleChanges = movementHistory.map(
+    item => Math.abs(item.torsoAngleChange)
+  );
+
+  const hipMovementRange =
+    Math.max(...hipPositions) -
+    Math.min(...hipPositions);
+
+  const torsoAngleRange =
+    Math.max(...torsoAngles) -
+    Math.min(...torsoAngles);
+
+  const maxVerticalSpeed =
+    Math.max(...verticalSpeeds);
+
+  const maxTorsoAngleChange =
+    Math.max(...torsoAngleChanges);
+
+  latestHistory = {
+    sampleCount: movementHistory.length,
+    windowDuration: HISTORY_WINDOW_MS / 1000,
+    hipMovementRange,
+    torsoAngleRange,
+    maxVerticalSpeed,
+    maxTorsoAngleChange
+  };
+
+  return latestHistory;
 }
 
+// =====================================
+// PRE-FALL 2.0 - AUTOMATIC CALIBRATION
+// =====================================
+
+let lastCalibrationSampleTime = 0;
+
 function calculateJointAngle(a, b, c) {
-  if (!a || !b || !c) return null;
-  const radians = Math.atan2(c.y - b.y, c.x - b.x) -
-                  Math.atan2(a.y - b.y, a.x - b.x);
+
+  const radians = Math.atan2(
+    c.y - b.y,
+    c.x - b.x
+  ) - Math.atan2(
+    a.y - b.y,
+    a.x - b.x
+  );
+
   let angle = Math.abs(radians * 180 / Math.PI);
-  if (angle > 180) angle = 360 - angle;
+
+  if (angle > 180) {
+    angle = 360 - angle;
+  }
+
   return angle;
 }
 
-function classifyPosture(metrics, body) {
-  const tilt = Math.abs(metrics.torsoAngle);
+function updateCalibration(metrics, body) {
 
-  if (tilt >= 65) return "LYING / HORIZONTAL";
-  if (tilt >= 40) return "BENDING / LEANING";
+  if (isCalibrated) {
+    return "CALIBRATED";
+  }
 
+  if (!metrics || !body) {
+    calibrationSamples = [];
+    lastCalibrationSampleTime = 0;
+    return "WAITING FOR CLEAR BODY";
+  }
+
+  // Check whether the person is standing upright
   const leftKneeAngle = calculateJointAngle(
-    body.leftHip, body.leftKnee, body.leftAnkle
+    body.leftHip,
+    body.leftKnee,
+    body.leftAnkle
   );
+
   const rightKneeAngle = calculateJointAngle(
-    body.rightHip, body.rightKnee, body.rightAnkle
+    body.rightHip,
+    body.rightKnee,
+    body.rightAnkle
   );
 
-  const availableKneeAngles = [leftKneeAngle, rightKneeAngle]
-    .filter(angle => angle !== null);
+  const upright =
+    Math.abs(metrics.torsoAngle) <= 25 &&
+    leftKneeAngle >= 145 &&
+    rightKneeAngle >= 145;
 
-  if (availableKneeAngles.length > 0 &&
-      availableKneeAngles.some(angle => angle < 135)) {
-    return "SITTING / BENT LEGS";
+  if (!upright) {
+    calibrationSamples = [];
+    lastCalibrationSampleTime = 0;
+    return "PLEASE STAND UPRIGHT";
   }
 
-  if (metrics.lowerBodyVisible) return "STANDING / UPRIGHT";
-  return "UPRIGHT (PARTIAL BODY)";
-}
+  // Collect samples every 100 milliseconds
+  const now = performance.now();
 
-function classifyCondition(metrics, movement, now) {
-  if (fallConfirmed) return "FALL";
+  if (now - lastCalibrationSampleTime >= 100) {
 
-  const tilt = Math.abs(metrics.torsoAngle);
-  const history = movementHistory;
-  const recent = history.filter(item => now - item.time <= 1800);
+    calibrationSamples.push({
+      hipY: metrics.bodyCenterY,
+      shoulderWidth: metrics.shoulderWidth,
+      time: now
+    });
 
-  // Establish an upright reference opportunistically. It is not required
-  // to start monitoring and is not a compulsory personal calibration.
-  if (tilt < 30) {
-    lastStableUprightMetrics = metrics;
-    lastStableUprightTime = now;
+    lastCalibrationSampleTime = now;
   }
 
-  const downwardSpeed = movement
-    ? movement.normalizedVerticalSpeed
-    : 0;
-
-  // Screen Y increases downward. A positive normalized speed means descent.
-  if (downwardSpeed > 0.85) recentRapidDescentTime = now;
-
-  const hadRecentDescent =
-    recentRapidDescentTime !== null &&
-    now - recentRapidDescentTime <= 2500;
-
-  let relativeHipDrop = 0;
-  if (lastStableUprightMetrics) {
-    relativeHipDrop =
-      (metrics.hipCenterY - lastStableUprightMetrics.hipCenterY) /
-      Math.max(lastStableUprightMetrics.torsoLength, 1);
-  }
-
-  // Fall requires a transition from an upright reference, rapid descent,
-  // and a sustained horizontal/low posture. A still photo cannot satisfy
-  // the movement transition by itself.
-  const fallLikePosture = tilt >= 60 || relativeHipDrop >= 0.9;
-  const fallCandidate =
-    hadRecentDescent &&
-    fallLikePosture &&
-    relativeHipDrop >= 0.35;
-
-  if (fallCandidate) {
-    if (fallCandidateStartTime === null) fallCandidateStartTime = now;
-    if (now - fallCandidateStartTime >= FALL_CONFIRMATION_MS) {
-      fallConfirmed = true;
-      return "FALL";
-    }
-  } else if (!fallLikePosture || !hadRecentDescent) {
-    fallCandidateStartTime = null;
-  }
-
-  // A person already horizontal, sitting or lying down is not automatically
-  // considered unstable. Instability is based on recent dynamic changes.
-  const maxRecentAngleChange = recent.reduce(
-    (maximum, item) => Math.max(maximum, Math.abs(item.angleChange)),
-    0
+  // Keep only the latest 2.5 seconds
+  calibrationSamples = calibrationSamples.filter(
+    sample => now - sample.time <= 2500
   );
-  const recentHipRange = recent.length > 1
-    ? (Math.max(...recent.map(item => item.hipY)) -
-       Math.min(...recent.map(item => item.hipY))) /
-       Math.max(metrics.torsoLength, 1)
-    : 0;
 
-  const dynamicInstability =
-    (maxRecentAngleChange >= 18 && recentHipRange >= 0.18) ||
-    (Math.abs(downwardSpeed) >= 0.75 && tilt >= 25);
-
-  if (dynamicInstability) return "INSTABILITY";
-  return "NORMAL";
-}
-
-function smoothClassification(next, now) {
-  if (next === "FALL") return "FALL";
-  if (next === currentClassification) {
-    pendingClassification = null;
-    pendingClassificationSince = 0;
-    return currentClassification;
+  if (calibrationSamples.length < 15) {
+    return "CALIBRATING... " +
+      calibrationSamples.length + "/15";
   }
 
-  // Do not delay a possible warning excessively; short smoothing suppresses
-  // frame-to-frame flicker in NORMAL/INSTABILITY.
-  if (pendingClassification !== next) {
-    pendingClassification = next;
-    pendingClassificationSince = now;
-    return currentClassification === "WAITING" ? next : currentClassification;
-  }
-
-  if (now - pendingClassificationSince >= CLASSIFICATION_HOLD_MS) {
-    currentClassification = next;
-    pendingClassification = null;
-    pendingClassificationSince = 0;
-  }
-  return currentClassification;
-}
-
-function handleTrackingInterruption(now, points) {
-  const interruptionDuration = lastValidTime ? now - lastValidTime : Infinity;
-
-  if (interruptionDuration <= TRACKING_GRACE_MS && lastValidMetrics) {
-    // Preserve recent history and the last useful classification briefly.
-    document.getElementById("status").textContent = currentClassification;
-    document.getElementById("posture").textContent =
-      "Posture: TRACKING BODY...";
-    sendToMIT({
-      detected: true,
-      status: "PERSON DETECTED",
-      classification: currentClassification,
-      posture: "TRACKING",
-      tracking: "PARTIAL",
-      keypoints: points.map(point => ({
-        x: Number.isFinite(point.x) ? point.x : 0,
-        y: Number.isFinite(point.y) ? point.y : 0,
-        score: Number.isFinite(point.score) ? point.score : 0
-      }))
-    });
-  } else {
-    currentClassification = "WAITING";
-    document.getElementById("status").textContent = "WAITING FOR CLEAR BODY";
-    document.getElementById("posture").textContent = "Posture: UNCLEAR";
-    sendToMIT({
-      detected: true,
-      status: "PERSON DETECTED",
-      classification: "WAITING",
-      posture: "UNCLEAR",
-      tracking: "PARTIAL",
-      keypoints: points.map(point => ({
-        x: Number.isFinite(point.x) ? point.x : 0,
-        y: Number.isFinite(point.y) ? point.y : 0,
-        score: Number.isFinite(point.score) ? point.score : 0
-      }))
-    });
-  }
-}
-
-function handleNoPerson(now) {
-  const interruptionDuration = lastValidTime ? now - lastValidTime : Infinity;
-
-  if (interruptionDuration <= TRACKING_GRACE_MS && lastValidMetrics) {
-    document.getElementById("status").textContent = currentClassification;
-    document.getElementById("posture").textContent =
-      "Posture: TEMPORARILY NOT VISIBLE";
-    sendToMIT({
-      detected: false,
-      status: "TEMPORARY TRACKING LOSS",
-      classification: currentClassification,
-      posture: "TEMPORARILY NOT VISIBLE",
-      tracking: "GRACE_PERIOD",
-      keypoints: []
-    });
-    return;
-  }
-
-  document.getElementById("status").textContent = "NO PERSON DETECTED";
-  document.getElementById("posture").textContent = "Posture: --";
-  sendToMIT({
-    detected: false,
-    status: "NO PERSON DETECTED",
-    classification: "WAITING",
-    posture: "UNKNOWN",
-    tracking: "LOST",
-    keypoints: []
-  });
-
-  // Keep the recent history buffer until it naturally expires. Do not
-  // erase a confirmed fall state automatically.
-  movementHistory = movementHistory.filter(
-    item => now - item.time <= HISTORY_WINDOW_MS
+  // Calculate measurement ranges
+  const hipValues = calibrationSamples.map(
+    sample => sample.hipY
   );
+
+  const shoulderValues = calibrationSamples.map(
+    sample => sample.shoulderWidth
+  );
+
+  const hipRange =
+    Math.max(...hipValues) - Math.min(...hipValues);
+
+  const shoulderRange =
+    Math.max(...shoulderValues) -
+    Math.min(...shoulderValues);
+
+  const averageShoulderWidth =
+    shoulderValues.reduce((sum, value) => sum + value, 0) /
+    shoulderValues.length;
+
+  // Check that the person remains reasonably stable
+  const stable =
+    averageShoulderWidth > 0 &&
+    hipRange <= averageShoulderWidth * 0.15 &&
+    shoulderRange <= averageShoulderWidth * 0.15;
+
+  if (!stable) {
+    return "KEEP STILL - CALIBRATING";
+  }
+
+  // Establish the initial personal baseline
+  baselineHipY =
+    hipValues.reduce((sum, value) => sum + value, 0) /
+    hipValues.length;
+
+  baselineShoulderWidth = averageShoulderWidth;
+
+  isCalibrated = true;
+
+  return "CALIBRATION COMPLETE";
 }
 
 function stopCamera() {
   running = false;
   busy = false;
 
-  if (animationId !== null) {
+  if (animationId) {
     cancelAnimationFrame(animationId);
     animationId = null;
   }
@@ -686,10 +747,13 @@ function stopCamera() {
   }
 
   video.srcObject = null;
+
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  document.getElementById("status").textContent = "CAMERA STOPPED";
-  document.getElementById("posture").textContent = "Posture: --";
+
+  document.getElementById("status").textContent =
+    "CAMERA STOPPED";
 }
 </script>
+
 </body>
 </html>
