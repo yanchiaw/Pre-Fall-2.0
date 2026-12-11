@@ -665,63 +665,71 @@ function classifyPosture(metrics, body, movement, now) {
   const leftKneeAngle = calculateJointAngle(body.leftHip, body.leftKnee, body.leftAnkle);
   const rightKneeAngle = calculateJointAngle(body.rightHip, body.rightKnee, body.rightAnkle);
   const kneeAngles = [leftKneeAngle, rightKneeAngle].filter(angle => angle !== null);
-  const bentKneeCount = kneeAngles.filter(angle => angle < 125).length;
   const deeplyBentKneeCount = kneeAngles.filter(angle => angle < 110).length;
   const moderateKneeCount = kneeAngles.filter(angle => angle < 145).length;
   const tilt = Math.abs(metrics.torsoAngle);
   const hasLegs = !!(body.leftKnee || body.rightKnee);
 
-  // Store short normalized leg-motion history for posture context.
-  // Movement intensity alone must not be interpreted as instability.
   postureHistory.push({
     time: now,
+    leftAnkleX: body.leftAnkle ? body.leftAnkle.x / metrics.torsoLength : null,
+    rightAnkleX: body.rightAnkle ? body.rightAnkle.x / metrics.torsoLength : null,
     leftAnkleY: body.leftAnkle ? body.leftAnkle.y / metrics.torsoLength : null,
     rightAnkleY: body.rightAnkle ? body.rightAnkle.y / metrics.torsoLength : null,
+    leftKneeX: body.leftKnee ? body.leftKnee.x / metrics.torsoLength : null,
+    rightKneeX: body.rightKnee ? body.rightKnee.x / metrics.torsoLength : null,
     leftKneeY: body.leftKnee ? body.leftKnee.y / metrics.torsoLength : null,
     rightKneeY: body.rightKnee ? body.rightKnee.y / metrics.torsoLength : null,
+    hipX: metrics.hipCenterX / metrics.torsoLength,
     hipY: metrics.hipCenterY / metrics.torsoLength
   });
-  postureHistory = postureHistory.filter(item => now - item.time <= 1400);
+  postureHistory = postureHistory.filter(item => now - item.time <= 1600);
 
-  if (movement && (Math.abs(movement.normalizedVerticalSpeed) > 0.12 ||
-                   Math.abs(movement.normalizedHorizontalSpeed) > 0.12 ||
-                   Math.abs(movement.torsoAngleChange) > 8)) {
+  if (movement && (
+      Math.abs(movement.normalizedVerticalSpeed) > 0.12 ||
+      Math.abs(movement.normalizedHorizontalSpeed) > 0.12 ||
+      Math.abs(movement.torsoAngleChange) > 8)) {
     observedMeaningfulMovement = true;
   }
 
-  // Walking requires repeated lower-limb movement rather than a single noisy frame.
+  // Side-view walking often moves the ankles horizontally across the image.
+  // Use the range of ankle X and Y coordinates rather than only vertical travel.
   let walkingMotion = false;
-  if (postureHistory.length >= 5 && hasLegs) {
-    const first = postureHistory[0];
-    const last = postureHistory[postureHistory.length - 1];
-    const leftTravel = first.leftAnkleY !== null && last.leftAnkleY !== null
-      ? Math.abs(last.leftAnkleY - first.leftAnkleY) : 0;
-    const rightTravel = first.rightAnkleY !== null && last.rightAnkleY !== null
-      ? Math.abs(last.rightAnkleY - first.rightAnkleY) : 0;
-    const hipStable = Math.abs(last.hipY - first.hipY) < 0.45;
-    walkingMotion = hipStable && Math.max(leftTravel, rightTravel) > 0.28 &&
-      Math.min(leftTravel, rightTravel) > 0.08;
+  if (postureHistory.length >= 6 && hasLegs) {
+    const rangeOf = key => {
+      const values = postureHistory.map(item => item[key]).filter(Number.isFinite);
+      return values.length >= 4 ? Math.max(...values) - Math.min(...values) : 0;
+    };
+    const ankleTravel = Math.max(
+      rangeOf("leftAnkleX"), rangeOf("rightAnkleX"),
+      rangeOf("leftAnkleY"), rangeOf("rightAnkleY")
+    );
+    const kneeTravel = Math.max(
+      rangeOf("leftKneeX"), rangeOf("rightKneeX"),
+      rangeOf("leftKneeY"), rangeOf("rightKneeY")
+    );
+    const hipHorizontalTravel = rangeOf("hipX");
+    const hipVerticalTravel = rangeOf("hipY");
+    walkingMotion = ankleTravel > 0.18 &&
+      (kneeTravel > 0.10 || hipHorizontalTravel > 0.12) &&
+      hipVerticalTravel < 0.65;
   }
 
   if (tilt >= 70) return "LYING";
   if (tilt >= 42 && tilt < 70) {
-    // Deep knee flexion plus a relatively upright torso is more consistent
-    // with sitting; forward torso tilt with straighter knees is bending.
-    if (bentKneeCount >= 2 || deeplyBentKneeCount >= 1) return "SITTING";
+    if (deeplyBentKneeCount >= 1 || moderateKneeCount >= 2) return "SITTING";
     return "BENDING";
   }
   if (tilt >= 28 && tilt < 42) {
-    if (moderateKneeCount >= 2 || deeplyBentKneeCount >= 1) return "SITTING";
+    if (deeplyBentKneeCount >= 1 || moderateKneeCount >= 2) return "SITTING";
     return "BENDING";
   }
   if (walkingMotion) return "WALKING";
-  if (bentKneeCount >= 2 || deeplyBentKneeCount >= 1) return "SITTING";
-  if (moderateKneeCount >= 2 && metrics.lowerBodyVisible) return "SITTING";
+  if (deeplyBentKneeCount >= 1 || moderateKneeCount >= 2) return "SITTING";
   if (tilt >= 18) return "RECLINING";
   if (metrics.lowerBodyVisible) return "STANDING";
   return "UNCLEAR";
 }
-
 function classifyCondition(metrics, movement, now) {
   const posture = currentPosture || "UNCLEAR";
   const isSeated = posture === "SITTING";
@@ -736,26 +744,34 @@ function classifyCondition(metrics, movement, now) {
   const downwardSpeed = movement ? movement.normalizedVerticalSpeed : 0;
   const angleChangeNow = movement ? Math.abs(movement.torsoAngleChange) : 0;
 
-  const recentAngleExcursion = recent.length > 1
-    ? Math.max(...recent.map(item => item.torsoAngle)) -
-      Math.min(...recent.map(item => item.torsoAngle)) : 0;
+  // Compare angles relative to the first sample to avoid false rotation spikes
+  // when the torso axis crosses the +/-90 degree boundary.
+  const angleOffsets = recent.length > 1
+    ? recent.map(item => shortestTorsoAngleChange(item.torsoAngle, recent[0].torsoAngle))
+    : [0];
+  const recentAngleExcursion = angleOffsets.length > 1
+    ? Math.max(...angleOffsets) - Math.min(...angleOffsets) : 0;
   const recentHipRange = recent.length > 1
     ? (Math.max(...recent.map(item => item.hipY)) -
        Math.min(...recent.map(item => item.hipY))) /
        Math.max(metrics.torsoLength, 1) : 0;
 
-  // A stable upright/seated recovery requires a recognisable posture and
-  // low torso/hip movement over multiple frames, not one noisy keypoint frame.
-  const stableRecoveryPosture = (isStanding || isSeated) &&
-    tilt < FALL_RECOVERY_TILT_DEGREES &&
-    recentHipRange < 0.14 &&
-    recentAngleExcursion < 18;
+  // Stable recovery uses torso geometry and low movement, not only an exact
+  // STANDING/SITTING label. This is important for side-facing people.
+  const uprightGeometry = tilt < 28 && metrics.lowerBodyVisible &&
+    (isStanding || isWalking || isBending || posture === "UNCLEAR");
+  const seatedGeometry = isSeated && tilt < 42;
+  const stableRecoveryPosture = (uprightGeometry || seatedGeometry) &&
+    recentHipRange < 0.20 &&
+    recentAngleExcursion < 22 &&
+    angleChangeNow < 12;
 
-  // Confirmed FALL is latched only until a sustained stable recovery.
+  // FALL is an event state, not a permanent label. Release it after sustained
+  // tracked recovery to a stable upright or seated posture.
   if (fallConfirmed) {
     if (stableRecoveryPosture) {
       if (fallRecoveryStartTime === null) fallRecoveryStartTime = now;
-      if (now - fallRecoveryStartTime >= 1500) {
+      if (now - fallRecoveryStartTime >= 1200) {
         fallConfirmed = false;
         fallRecoveryStartTime = null;
         fallCandidateStartTime = null;
@@ -768,10 +784,12 @@ function classifyCondition(metrics, movement, now) {
         instabilityEventSince = null;
         instabilityCandidateStart = null;
         instabilityRecoveryStart = null;
-        lastStableUprightMetrics = isStanding ? metrics : lastStableUprightMetrics;
-        lastStableUprightTime = isStanding ? now : lastStableUprightTime;
-        lastStableSeatedMetrics = isSeated ? metrics : lastStableSeatedMetrics;
-        lastStableSeatedTime = isSeated ? now : lastStableSeatedTime;
+        lastStableUprightMetrics = metrics;
+        lastStableUprightTime = now;
+        if (isSeated) {
+          lastStableSeatedMetrics = metrics;
+          lastStableSeatedTime = now;
+        }
         return "NORMAL";
       }
     } else {
@@ -780,12 +798,12 @@ function classifyCondition(metrics, movement, now) {
     return "FALL";
   }
 
-  // Stable references are refreshed only outside a possible fall event.
-  if (isStanding && tilt < 30 && !fallEventActive) {
+  if ((isStanding || isWalking) && tilt < 28 &&
+      recentHipRange < 0.20 && !fallEventActive) {
     lastStableUprightMetrics = metrics;
     lastStableUprightTime = now;
   }
-  if (isSeated && !fallEventActive) {
+  if (isSeated && !fallEventActive && recentHipRange < 0.20) {
     lastStableSeatedMetrics = metrics;
     lastStableSeatedTime = now;
   }
@@ -805,8 +823,6 @@ function classifyCondition(metrics, movement, now) {
       Math.max(lastStableSeatedMetrics.torsoLength, 1));
   }
 
-  // Preserve rapid-descent evidence while the person moves through bending
-  // or reclining labels. Do not clear it in the NORMAL posture branch.
   if (downwardSpeed > 0.72) recentRapidDescentTime = now;
   const recentDescent = recentRapidDescentTime !== null &&
     now - recentRapidDescentTime <= 1800;
@@ -854,7 +870,6 @@ function classifyCondition(metrics, movement, now) {
       fallEventRecoverySince = null;
     }
 
-    // Keep a possible fall event alive through temporary posture changes.
     if (now - fallEventLastEvidenceAt <= 2200) return "INSTABILITY";
 
     fallEventActive = false;
@@ -865,9 +880,8 @@ function classifyCondition(metrics, movement, now) {
     recentRapidDescentTime = null;
   }
 
-  // INSTABILITY needs a sustained, coherent lean-and-drop pattern.
-  // Short bursts such as kicking, reaching, mirror movement or holding an
-  // object should not trigger it from a single noisy frame.
+  // INSTABILITY requires a sustained lean/descent sequence, not ordinary
+  // horizontal movement such as side-view walking.
   const abruptLeanEvidence = !isSeated && !isHorizontal &&
     !isWalking &&
     downwardSpeed > 0.82 &&
@@ -884,31 +898,35 @@ function classifyCondition(metrics, movement, now) {
       return "INSTABILITY";
     }
     return currentClassification === "INSTABILITY" ? "INSTABILITY" : "NORMAL";
-  } else {
-    instabilityCandidateStart = null;
   }
+  instabilityCandidateStart = null;
 
-  // Clear INSTABILITY after the person returns to a stable standing/seated
-  // posture. This is independent of the previous classification label.
-  if (stableRecoveryPosture) {
-    if (instabilityRecoveryStart === null) instabilityRecoveryStart = now;
-    if (now - instabilityRecoveryStart >= 750) {
+  // Explicitly clear an old INSTABILITY event after stable recovery.
+  if (currentClassification === "INSTABILITY" || instabilityEventSince !== null) {
+    if (stableRecoveryPosture) {
+      if (instabilityRecoveryStart === null) instabilityRecoveryStart = now;
+      if (now - instabilityRecoveryStart >= 800) {
+        instabilityEventSince = null;
+        instabilityRecoveryStart = null;
+        recentRapidDescentTime = null;
+        return "NORMAL";
+      }
+      return "INSTABILITY";
+    }
+    instabilityRecoveryStart = null;
+
+    // A recognised upright walking/standing posture is enough to release the
+    // previous label when the person is moving normally and not leaning.
+    if (isUpright && recentHipRange < 0.35 && recentAngleExcursion < 30) {
       instabilityEventSince = null;
-      instabilityRecoveryStart = null;
-      recentRapidDescentTime = null;
       return "NORMAL";
     }
-    if (currentClassification === "INSTABILITY") return "INSTABILITY";
-  } else {
-    instabilityRecoveryStart = null;
+    return "INSTABILITY";
   }
 
-  // Ordinary postures and everyday activity remain NORMAL unless an event
-  // sequence above supplies evidence for instability or a fall.
   if (isHorizontal || isSeated || isBending || isReclining || isUpright) {
     return "NORMAL";
   }
-
   if (posture === "UNCLEAR") return "UNKNOWN";
   return "WAITING";
 }
