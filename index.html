@@ -163,6 +163,7 @@ let fallEventLastEvidenceAt = 0;
 let fallEventPeakDrop = 0;
 let fallEventRecoverySince = null;
 let instabilityEventSince = null;
+let instabilityCandidateStart = null;
 
 function resetAnalysisState() {
   lastValidMetrics = null;
@@ -193,6 +194,8 @@ function resetAnalysisState() {
   fallEventPeakDrop = 0;
   fallEventRecoverySince = null;
   instabilityEventSince = null;
+  instabilityCandidateStart = null;
+  lastSendTime = 0;
 }
 
 function sendToMIT(data, force = false) {
@@ -214,8 +217,14 @@ const connections = [
 ];
 
 async function startCamera() {
-  // Prevent double taps while Android is opening the camera or MoveNet loads.
-  if (starting || running) return;
+  // Ignore repeated taps only while startup is in progress.
+  if (starting) return;
+
+  // START CAMERA also acts as a full restart if analysis is already running.
+  // stopCamera() is synchronous; getUserMedia is still called directly below
+  // in this click-triggered function, preserving browser camera permission flow.
+  if (running) stopCamera();
+
   starting = true;
 
   // Fully release any stream left by an earlier start/stop cycle.
@@ -717,18 +726,36 @@ function classifyCondition(metrics, movement, now) {
   const posture = currentPosture || "UNCLEAR";
   const isSeated = posture === "SITTING";
   const isHorizontal = posture === "LYING";
-  const isUpright = posture === "STANDING" || posture === "WALKING";
+  const isStanding = posture === "STANDING";
+  const isWalking = posture === "WALKING";
+  const isUpright = isStanding || isWalking;
   const isBending = posture === "BENDING";
   const isReclining = posture === "RECLINING";
   const tilt = Math.abs(metrics.torsoAngle);
-  const recent = movementHistory.filter(item => now - item.time <= 1600);
+  const recent = movementHistory.filter(item => now - item.time <= 1500);
   const downwardSpeed = movement ? movement.normalizedVerticalSpeed : 0;
   const angleChangeNow = movement ? Math.abs(movement.torsoAngleChange) : 0;
 
+  const recentAngleExcursion = recent.length > 1
+    ? Math.max(...recent.map(item => item.torsoAngle)) -
+      Math.min(...recent.map(item => item.torsoAngle)) : 0;
+  const recentHipRange = recent.length > 1
+    ? (Math.max(...recent.map(item => item.hipY)) -
+       Math.min(...recent.map(item => item.hipY))) /
+       Math.max(metrics.torsoLength, 1) : 0;
+
+  // A stable upright/seated recovery requires a recognisable posture and
+  // low torso/hip movement over multiple frames, not one noisy keypoint frame.
+  const stableRecoveryPosture = (isStanding || isSeated) &&
+    tilt < FALL_RECOVERY_TILT_DEGREES &&
+    recentHipRange < 0.14 &&
+    recentAngleExcursion < 18;
+
+  // Confirmed FALL is latched only until a sustained stable recovery.
   if (fallConfirmed) {
-    if ((isUpright || isSeated) && tilt < FALL_RECOVERY_TILT_DEGREES) {
+    if (stableRecoveryPosture) {
       if (fallRecoveryStartTime === null) fallRecoveryStartTime = now;
-      if (now - fallRecoveryStartTime >= 2200) {
+      if (now - fallRecoveryStartTime >= 1500) {
         fallConfirmed = false;
         fallRecoveryStartTime = null;
         fallCandidateStartTime = null;
@@ -738,8 +765,11 @@ function classifyCondition(metrics, movement, now) {
         fallEventLastEvidenceAt = 0;
         fallEventPeakDrop = 0;
         fallEventRecoverySince = null;
-        lastStableUprightMetrics = isUpright ? metrics : lastStableUprightMetrics;
-        lastStableUprightTime = isUpright ? now : lastStableUprightTime;
+        instabilityEventSince = null;
+        instabilityCandidateStart = null;
+        instabilityRecoveryStart = null;
+        lastStableUprightMetrics = isStanding ? metrics : lastStableUprightMetrics;
+        lastStableUprightTime = isStanding ? now : lastStableUprightTime;
         lastStableSeatedMetrics = isSeated ? metrics : lastStableSeatedMetrics;
         lastStableSeatedTime = isSeated ? now : lastStableSeatedTime;
         return "NORMAL";
@@ -750,8 +780,8 @@ function classifyCondition(metrics, movement, now) {
     return "FALL";
   }
 
-  // Freeze the last stable reference while a possible fall is being evaluated.
-  if (isUpright && tilt < 30 && !fallEventActive) {
+  // Stable references are refreshed only outside a possible fall event.
+  if (isStanding && tilt < 30 && !fallEventActive) {
     lastStableUprightMetrics = metrics;
     lastStableUprightTime = now;
   }
@@ -759,14 +789,6 @@ function classifyCondition(metrics, movement, now) {
     lastStableSeatedMetrics = metrics;
     lastStableSeatedTime = now;
   }
-
-  const recentAngleExcursion = recent.length > 1
-    ? Math.max(...recent.map(item => item.torsoAngle)) -
-      Math.min(...recent.map(item => item.torsoAngle)) : 0;
-  const recentHipRange = recent.length > 1
-    ? (Math.max(...recent.map(item => item.hipY)) -
-       Math.min(...recent.map(item => item.hipY))) /
-       Math.max(metrics.torsoLength, 1) : 0;
 
   let relativeDrop = 0;
   let referenceAvailable = false;
@@ -783,12 +805,12 @@ function classifyCondition(metrics, movement, now) {
       Math.max(lastStableSeatedMetrics.torsoLength, 1));
   }
 
-  // Preserve rapid-descent evidence across intermediate BENDING/NORMAL labels.
+  // Preserve rapid-descent evidence while the person moves through bending
+  // or reclining labels. Do not clear it in the NORMAL posture branch.
   if (downwardSpeed > 0.72) recentRapidDescentTime = now;
   const recentDescent = recentRapidDescentTime !== null &&
     now - recentRapidDescentTime <= 1800;
 
-  // Require several independent signals before opening a fall event.
   const descentEvidence = referenceAvailable &&
     recentDescent &&
     relativeDrop >= 0.28 &&
@@ -815,10 +837,7 @@ function classifyCondition(metrics, movement, now) {
       return "FALL";
     }
 
-    const recovered = (isUpright || isSeated) &&
-      tilt < FALL_RECOVERY_TILT_DEGREES &&
-      relativeDrop < 0.22;
-
+    const recovered = stableRecoveryPosture && relativeDrop < 0.22;
     if (recovered) {
       if (fallEventRecoverySince === null) fallEventRecoverySince = now;
       if (now - fallEventRecoverySince >= 700) {
@@ -835,10 +854,9 @@ function classifyCondition(metrics, movement, now) {
       fallEventRecoverySince = null;
     }
 
-    // Crucially, do not let a normal-posture branch erase an unresolved event.
+    // Keep a possible fall event alive through temporary posture changes.
     if (now - fallEventLastEvidenceAt <= 2200) return "INSTABILITY";
 
-    // Expire an unresolved event only after its evidence window has elapsed.
     fallEventActive = false;
     fallEventStartedAt = 0;
     fallEventLastEvidenceAt = 0;
@@ -847,30 +865,47 @@ function classifyCondition(metrics, movement, now) {
     recentRapidDescentTime = null;
   }
 
-  // INSTABILITY: abrupt lean with displacement, not just ordinary activity.
-  const abruptLean = !isSeated && !isHorizontal &&
-    downwardSpeed > 0.78 &&
-    tilt >= 38 &&
-    angleChangeNow >= 16 &&
-    relativeDrop >= 0.18;
+  // INSTABILITY needs a sustained, coherent lean-and-drop pattern.
+  // Short bursts such as kicking, reaching, mirror movement or holding an
+  // object should not trigger it from a single noisy frame.
+  const abruptLeanEvidence = !isSeated && !isHorizontal &&
+    !isWalking &&
+    downwardSpeed > 0.82 &&
+    tilt >= 40 &&
+    angleChangeNow >= 18 &&
+    relativeDrop >= 0.20 &&
+    recentHipRange >= 0.10;
 
-  if (abruptLean) {
-    if (instabilityEventSince === null) instabilityEventSince = now;
-    instabilityRecoveryStart = null;
-    return "INSTABILITY";
+  if (abruptLeanEvidence) {
+    if (instabilityCandidateStart === null) instabilityCandidateStart = now;
+    if (now - instabilityCandidateStart >= 350) {
+      instabilityEventSince = now;
+      instabilityRecoveryStart = null;
+      return "INSTABILITY";
+    }
+    return currentClassification === "INSTABILITY" ? "INSTABILITY" : "NORMAL";
+  } else {
+    instabilityCandidateStart = null;
   }
 
-  if (currentClassification === "INSTABILITY" || instabilityEventSince !== null) {
+  // Clear INSTABILITY after the person returns to a stable standing/seated
+  // posture. This is independent of the previous classification label.
+  if (stableRecoveryPosture) {
     if (instabilityRecoveryStart === null) instabilityRecoveryStart = now;
-    if (now - instabilityRecoveryStart < 900) return "INSTABILITY";
+    if (now - instabilityRecoveryStart >= 750) {
+      instabilityEventSince = null;
+      instabilityRecoveryStart = null;
+      recentRapidDescentTime = null;
+      return "NORMAL";
+    }
+    if (currentClassification === "INSTABILITY") return "INSTABILITY";
+  } else {
     instabilityRecoveryStart = null;
-    instabilityEventSince = null;
   }
 
-  // A person already lying down when monitoring starts has no observed fall
-  // transition; ordinary stable postures remain NORMAL.
+  // Ordinary postures and everyday activity remain NORMAL unless an event
+  // sequence above supplies evidence for instability or a fall.
   if (isHorizontal || isSeated || isBending || isReclining || isUpright) {
-    if (!recentDescent) recentRapidDescentTime = null;
     return "NORMAL";
   }
 
@@ -1015,6 +1050,7 @@ function stopCamera() {
   }
 
   releaseCameraStream();
+  resetAnalysisState();
 
   if (detector) {
     try { detector.dispose(); } catch (_) {}
