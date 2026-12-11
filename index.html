@@ -156,6 +156,7 @@ let observedMeaningfulMovement = false;
 let lastStableSeatedMetrics = null;
 let lastStableSeatedTime = 0;
 let instabilityRecoveryStart = null;
+let uncertainSince = null;
 
 function resetAnalysisState() {
   lastValidMetrics = null;
@@ -179,6 +180,7 @@ function resetAnalysisState() {
   lastStableSeatedMetrics = null;
   lastStableSeatedTime = 0;
   instabilityRecoveryStart = null;
+  uncertainSince = null;
 }
 
 function sendToMIT(data, force = false) {
@@ -648,8 +650,8 @@ function classifyPosture(metrics, body, movement, now) {
   const tilt = Math.abs(metrics.torsoAngle);
   const hasLegs = !!(body.leftKnee || body.rightKnee);
 
-  // Store short normalized leg-motion history. This supports a cautious
-  // walking estimate; it is not a medical gait assessment.
+  // Store short normalized leg-motion history for posture context.
+  // Movement intensity alone must not be interpreted as instability.
   postureHistory.push({
     time: now,
     leftAnkleY: body.leftAnkle ? body.leftAnkle.y / metrics.torsoLength : null,
@@ -711,8 +713,9 @@ function classifyCondition(metrics, movement, now) {
   const downwardSpeed = movement ? movement.normalizedVerticalSpeed : 0;
   const angleChangeNow = movement ? Math.abs(movement.torsoAngleChange) : 0;
 
+  // Once a fall is confirmed, retain the alert until a clear recovery is observed.
   if (fallConfirmed) {
-    if ((isUpright || isSeated) && tilt < 35) {
+    if ((isUpright || isSeated) && tilt < FALL_RECOVERY_TILT_DEGREES) {
       if (fallRecoveryStartTime === null) fallRecoveryStartTime = now;
       if (now - fallRecoveryStartTime >= 2200) {
         fallConfirmed = false;
@@ -731,6 +734,7 @@ function classifyCondition(metrics, movement, now) {
     return "FALL";
   }
 
+  // Keep separate reference points for standing/walking and sitting.
   if (isUpright && tilt < 30) {
     lastStableUprightMetrics = metrics;
     lastStableUprightTime = now;
@@ -740,29 +744,6 @@ function classifyCondition(metrics, movement, now) {
     lastStableSeatedTime = now;
   }
 
-  // A camera that first sees a horizontal person has no evidence of how they
-  // reached that position. Hold UNKNOWN initially; only label RESTING after
-  // a sustained, stable observation window without descent evidence.
-  if (isHorizontal) {
-    if (initialHorizontalSince === null) initialHorizontalSince = now;
-    const horizontalMotion = movement &&
-      (Math.abs(movement.normalizedVerticalSpeed) > 0.10 || angleChangeNow > 7);
-    if (horizontalMotion) initialHorizontalSince = now;
-    if (!horizontalRestRecognized && !observedMeaningfulMovement &&
-        now - initialHorizontalSince < 5000) {
-      return "UNKNOWN";
-    }
-    if (!horizontalRestRecognized && now - initialHorizontalSince >= 5000) {
-      horizontalRestRecognized = true;
-    }
-  } else {
-    initialHorizontalSince = null;
-    horizontalRestRecognized = false;
-  }
-
-  if (downwardSpeed > 0.75) recentRapidDescentTime = now;
-  const hadRecentDescent = recentRapidDescentTime !== null &&
-    now - recentRapidDescentTime <= 1800;
   const recentAngleExcursion = recent.length > 1
     ? Math.max(...recent.map(item => item.torsoAngle)) -
       Math.min(...recent.map(item => item.torsoAngle)) : 0;
@@ -771,87 +752,123 @@ function classifyCondition(metrics, movement, now) {
        Math.min(...recent.map(item => item.hipY))) /
        Math.max(metrics.torsoLength, 1) : 0;
 
-  // Compare against the last stable upright OR seated reference. This allows
-  // detection of a possible seated-to-floor transition as well as standing falls.
+  // Estimate the downward displacement from the most recent stable posture.
   let relativeDrop = 0;
-  let referenceAge = Infinity;
-  if (lastStableUprightMetrics && lastStableUprightTime) {
-    referenceAge = now - lastStableUprightTime;
-    if (referenceAge <= 12000) {
-      relativeDrop = Math.max(relativeDrop,
-        (metrics.hipCenterY - lastStableUprightMetrics.hipCenterY) /
-        Math.max(lastStableUprightMetrics.torsoLength, 1));
-    }
+  if (lastStableUprightMetrics && now - lastStableUprightTime <= 10000) {
+    relativeDrop = Math.max(relativeDrop,
+      (metrics.hipCenterY - lastStableUprightMetrics.hipCenterY) /
+      Math.max(lastStableUprightMetrics.torsoLength, 1));
   }
-  if (lastStableSeatedMetrics && lastStableSeatedTime) {
-    const age = now - lastStableSeatedTime;
-    if (age <= 8000) {
-      relativeDrop = Math.max(relativeDrop,
-        (metrics.hipCenterY - lastStableSeatedMetrics.hipCenterY) /
-        Math.max(lastStableSeatedMetrics.torsoLength, 1));
-    }
-    referenceAge = Math.min(referenceAge, age);
+  if (lastStableSeatedMetrics && now - lastStableSeatedTime <= 7000) {
+    relativeDrop = Math.max(relativeDrop,
+      (metrics.hipCenterY - lastStableSeatedMetrics.hipCenterY) /
+      Math.max(lastStableSeatedMetrics.torsoLength, 1));
   }
 
-  const fallTransition = hadRecentDescent && relativeDrop >= 0.42 &&
-    (recentAngleExcursion >= 32 || angleChangeNow >= 28) &&
-    (isHorizontal || (tilt >= 48 && recentHipRange >= 0.30));
+  // A fall needs a sequence: fast downward movement, meaningful body drop,
+  // substantial torso rotation, and a low/horizontal final posture.
+  // Ordinary running, play, bending, and lying down do not satisfy this alone.
+  if (downwardSpeed > 1.05) recentRapidDescentTime = now;
+  const recentDescent = recentRapidDescentTime !== null &&
+    now - recentRapidDescentTime <= 1200;
 
-  if (fallTransition) {
+  const fallEvidence = recentDescent &&
+    relativeDrop >= 0.50 &&
+    (recentAngleExcursion >= 38 || angleChangeNow >= 34) &&
+    (isHorizontal || tilt >= 55) &&
+    (isHorizontal || recentHipRange >= 0.25);
+
+  if (fallEvidence) {
     if (fallCandidateStartTime === null) fallCandidateStartTime = now;
-    if (now - fallCandidateStartTime >= FALL_CONFIRMATION_MS) {
+  } else if (fallCandidateStartTime !== null) {
+    // Allow the person to settle into a horizontal posture after the initial
+    // descent; do not require the torso to keep rotating on every frame.
+    const candidateAge = now - fallCandidateStartTime;
+    const settledAfterDescent = candidateAge <= 1500 &&
+      (isHorizontal || tilt >= 55) && relativeDrop >= 0.50;
+    if (!settledAfterDescent) fallCandidateStartTime = null;
+  }
+
+  if (fallCandidateStartTime !== null) {
+    const candidateAge = now - fallCandidateStartTime;
+    const remainsFallLike = (isHorizontal || tilt >= 55) && relativeDrop >= 0.50;
+    if (!remainsFallLike) {
+      fallCandidateStartTime = null;
+    } else if (candidateAge >= FALL_CONFIRMATION_MS) {
       fallConfirmed = true;
       fallRecoveryStartTime = null;
       return "FALL";
     }
-  } else {
-    fallCandidateStartTime = null;
   }
 
-  // Controlled postures are NORMAL; static posture alone cannot prove a fall.
-  if (isSeated || isBending || isReclining || isUpright ||
-      (isHorizontal && horizontalRestRecognized)) {
-    // A dynamic disturbance is INSTABILITY only if it is followed by recovery
-    // toward a stable upright/seated posture rather than a sustained fall state.
-    const dynamicDisturbance = recentAngleExcursion >= 26 && recentHipRange >= 0.24;
-    const suddenLean = Math.abs(downwardSpeed) >= 0.85 && tilt >= 30 && !isSeated;
-    if (dynamicDisturbance || suddenLean) {
+  // Normal daily activities are NORMAL, including sleeping/lying, running,
+  // playing, bending, sitting and walking. Static lying posture is not a fall.
+  if (isHorizontal || isSeated || isBending || isReclining || isUpright) {
+    // INSTABILITY requires a distinct sudden loss-of-balance signature.
+    // General movement or large movement-history variation is not sufficient.
+    const abruptLean = !isSeated &&
+      Math.abs(downwardSpeed) >= 1.00 &&
+      tilt >= 38 &&
+      angleChangeNow >= 18 &&
+      relativeDrop >= 0.16;
+
+    if (abruptLean) {
       instabilityRecoveryStart = null;
       return "INSTABILITY";
     }
+
+    // Keep INSTABILITY briefly while the person visibly regains an upright
+    // or seated posture, then return to NORMAL.
     if (currentClassification === "INSTABILITY") {
       if (instabilityRecoveryStart === null) instabilityRecoveryStart = now;
       if (now - instabilityRecoveryStart < 900) return "INSTABILITY";
       instabilityRecoveryStart = null;
     }
+    recentRapidDescentTime = null;
+    fallCandidateStartTime = null;
     return "NORMAL";
   }
 
-  if (isHorizontal || posture === "UNCLEAR") return "UNKNOWN";
-  if (!hadRecentDescent) recentRapidDescentTime = null;
+  // A brief poor keypoint frame must not immediately overwrite a valid result.
+  if (posture === "UNCLEAR") return "UNKNOWN";
   return "WAITING";
 }
-
 function smoothClassification(next, now) {
-  if (next === "FALL") return "FALL";
-  if (next === "UNKNOWN" || next === "WAITING") {
-    currentClassification = next;
-    pendingClassification = null;
-    pendingClassificationSince = 0;
-    return next;
+  if (next === "FALL") {
+    uncertainSince = null;
+    currentClassification = "FALL";
+    return "FALL";
   }
+
+  // Do not let a single unclear/partially occluded frame turn a running or
+  // playing person into UNKNOWN. Preserve the last valid result briefly.
+  if (next === "UNKNOWN" || next === "WAITING") {
+    if (uncertainSince === null) uncertainSince = now;
+    if (currentClassification === "NORMAL" ||
+        currentClassification === "INSTABILITY") {
+      if (now - uncertainSince < 1200) return currentClassification;
+    }
+    if (now - uncertainSince >= 1200) {
+      currentClassification = next;
+      pendingClassification = null;
+      pendingClassificationSince = 0;
+    }
+    return currentClassification;
+  }
+
+  uncertainSince = null;
+
   if (next === currentClassification) {
     pendingClassification = null;
     pendingClassificationSince = 0;
     return currentClassification;
   }
 
-  // Do not delay a possible warning excessively; short smoothing suppresses
-  // frame-to-frame flicker in NORMAL/INSTABILITY.
   if (pendingClassification !== next) {
     pendingClassification = next;
     pendingClassificationSince = now;
-    if (currentClassification === "WAITING") {
+    if (currentClassification === "WAITING" ||
+        currentClassification === "UNKNOWN") {
       currentClassification = next;
       pendingClassification = null;
       pendingClassificationSince = 0;
@@ -867,7 +884,6 @@ function smoothClassification(next, now) {
   }
   return currentClassification;
 }
-
 function handleTrackingInterruption(now, points) {
   const interruptionDuration = lastValidTime ? now - lastValidTime : Infinity;
 
