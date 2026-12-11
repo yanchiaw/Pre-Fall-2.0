@@ -149,6 +149,13 @@ let recentRapidDescentTime = null;
 let lastStableUprightMetrics = null;
 let lastStableUprightTime = 0;
 let lastSentPayload = null;
+let postureHistory = [];
+let initialHorizontalSince = null;
+let horizontalRestRecognized = false;
+let observedMeaningfulMovement = false;
+let lastStableSeatedMetrics = null;
+let lastStableSeatedTime = 0;
+let instabilityRecoveryStart = null;
 
 function resetAnalysisState() {
   lastValidMetrics = null;
@@ -165,6 +172,13 @@ function resetAnalysisState() {
   lastStableUprightMetrics = null;
   lastStableUprightTime = 0;
   lastSentPayload = null;
+  postureHistory = [];
+  initialHorizontalSince = null;
+  horizontalRestRecognized = false;
+  observedMeaningfulMovement = false;
+  lastStableSeatedMetrics = null;
+  lastStableSeatedTime = 0;
+  instabilityRecoveryStart = null;
 }
 
 function sendToMIT(data, force = false) {
@@ -342,7 +356,7 @@ async function detectPose() {
         lastValidMetrics = metrics;
         lastValidTime = now;
 
-        currentPosture = classifyPosture(metrics, body);
+        currentPosture = classifyPosture(metrics, body, movement, now);
         const classification = classifyCondition(metrics, movement, now);
         currentClassification = smoothClassification(classification, now);
 
@@ -624,55 +638,91 @@ function calculateJointAngle(a, b, c) {
   return angle;
 }
 
-function classifyPosture(metrics, body) {
-  // A bent knee is stronger evidence of sitting than torso tilt is of lying.
-  // This prevents a person leaning forward/backward while seated from being
-  // labelled as horizontal/lying.
-  const leftKneeAngle = calculateJointAngle(
-    body.leftHip, body.leftKnee, body.leftAnkle
-  );
-  const rightKneeAngle = calculateJointAngle(
-    body.rightHip, body.rightKnee, body.rightAnkle
-  );
+function classifyPosture(metrics, body, movement, now) {
+  const leftKneeAngle = calculateJointAngle(body.leftHip, body.leftKnee, body.leftAnkle);
+  const rightKneeAngle = calculateJointAngle(body.rightHip, body.rightKnee, body.rightAnkle);
+  const kneeAngles = [leftKneeAngle, rightKneeAngle].filter(angle => angle !== null);
+  const bentKneeCount = kneeAngles.filter(angle => angle < 125).length;
+  const deeplyBentKneeCount = kneeAngles.filter(angle => angle < 110).length;
+  const moderateKneeCount = kneeAngles.filter(angle => angle < 145).length;
+  const tilt = Math.abs(metrics.torsoAngle);
+  const hasLegs = !!(body.leftKnee || body.rightKnee);
 
-  const kneeAngles = [leftKneeAngle, rightKneeAngle]
-    .filter(angle => angle !== null);
+  // Store short normalized leg-motion history. This supports a cautious
+  // walking estimate; it is not a medical gait assessment.
+  postureHistory.push({
+    time: now,
+    leftAnkleY: body.leftAnkle ? body.leftAnkle.y / metrics.torsoLength : null,
+    rightAnkleY: body.rightAnkle ? body.rightAnkle.y / metrics.torsoLength : null,
+    leftKneeY: body.leftKnee ? body.leftKnee.y / metrics.torsoLength : null,
+    rightKneeY: body.rightKnee ? body.rightKnee.y / metrics.torsoLength : null,
+    hipY: metrics.hipCenterY / metrics.torsoLength
+  });
+  postureHistory = postureHistory.filter(item => now - item.time <= 1400);
 
-  const bentKneeCount = kneeAngles.filter(angle => angle < 150).length;
-
-  if (bentKneeCount >= 1) {
-    return "SITTING / BENT LEGS";
+  if (movement && (Math.abs(movement.normalizedVerticalSpeed) > 0.12 ||
+                   Math.abs(movement.normalizedHorizontalSpeed) > 0.12 ||
+                   Math.abs(movement.torsoAngleChange) > 8)) {
+    observedMeaningfulMovement = true;
   }
 
-  const tilt = Math.abs(metrics.torsoAngle);
+  // Walking requires repeated lower-limb movement rather than a single noisy frame.
+  let walkingMotion = false;
+  if (postureHistory.length >= 5 && hasLegs) {
+    const first = postureHistory[0];
+    const last = postureHistory[postureHistory.length - 1];
+    const leftTravel = first.leftAnkleY !== null && last.leftAnkleY !== null
+      ? Math.abs(last.leftAnkleY - first.leftAnkleY) : 0;
+    const rightTravel = first.rightAnkleY !== null && last.rightAnkleY !== null
+      ? Math.abs(last.rightAnkleY - first.rightAnkleY) : 0;
+    const hipStable = Math.abs(last.hipY - first.hipY) < 0.45;
+    walkingMotion = hipStable && Math.max(leftTravel, rightTravel) > 0.28 &&
+      Math.min(leftTravel, rightTravel) > 0.08;
+  }
 
-  if (tilt >= 65) return "LYING / HORIZONTAL";
-  if (tilt >= 40) return "BENDING / LEANING";
-
-  if (metrics.lowerBodyVisible) return "STANDING / UPRIGHT";
-  return "UPRIGHT (PARTIAL BODY)";
+  if (tilt >= 70) return "LYING";
+  if (tilt >= 42 && tilt < 70) {
+    // Deep knee flexion plus a relatively upright torso is more consistent
+    // with sitting; forward torso tilt with straighter knees is bending.
+    if (bentKneeCount >= 2 || deeplyBentKneeCount >= 1) return "SITTING";
+    return "BENDING";
+  }
+  if (tilt >= 28 && tilt < 42) {
+    if (moderateKneeCount >= 2 || deeplyBentKneeCount >= 1) return "SITTING";
+    return "BENDING";
+  }
+  if (walkingMotion) return "WALKING";
+  if (bentKneeCount >= 2 || deeplyBentKneeCount >= 1) return "SITTING";
+  if (moderateKneeCount >= 2 && metrics.lowerBodyVisible) return "SITTING";
+  if (tilt >= 18) return "RECLINING";
+  if (metrics.lowerBodyVisible) return "STANDING";
+  return "UNCLEAR";
 }
 
 function classifyCondition(metrics, movement, now) {
   const posture = currentPosture || "UNCLEAR";
-  const isSeated = posture === "SITTING / BENT LEGS";
-  const isHorizontal = posture === "LYING / HORIZONTAL";
-  const isUpright = posture === "STANDING / UPRIGHT" ||
-                    posture === "UPRIGHT (PARTIAL BODY)";
+  const isSeated = posture === "SITTING";
+  const isHorizontal = posture === "LYING";
+  const isUpright = posture === "STANDING" || posture === "WALKING";
+  const isBending = posture === "BENDING";
+  const isReclining = posture === "RECLINING";
   const tilt = Math.abs(metrics.torsoAngle);
+  const recent = movementHistory.filter(item => now - item.time <= 1800);
+  const downwardSpeed = movement ? movement.normalizedVerticalSpeed : 0;
+  const angleChangeNow = movement ? Math.abs(movement.torsoAngleChange) : 0;
 
-  // A confirmed fall remains visible until the person has clearly returned
-  // to an upright posture for a short, continuous recovery period.
   if (fallConfirmed) {
-    if (isUpright && tilt < 35) {
+    if ((isUpright || isSeated) && tilt < 35) {
       if (fallRecoveryStartTime === null) fallRecoveryStartTime = now;
       if (now - fallRecoveryStartTime >= 2200) {
         fallConfirmed = false;
         fallRecoveryStartTime = null;
         fallCandidateStartTime = null;
         recentRapidDescentTime = null;
-        lastStableUprightMetrics = metrics;
-        lastStableUprightTime = now;
+        lastStableUprightMetrics = isUpright ? metrics : lastStableUprightMetrics;
+        lastStableUprightTime = isUpright ? now : lastStableUprightTime;
+        lastStableSeatedMetrics = isSeated ? metrics : lastStableSeatedMetrics;
+        lastStableSeatedTime = isSeated ? now : lastStableSeatedTime;
         return "NORMAL";
       }
     } else {
@@ -681,55 +731,75 @@ function classifyCondition(metrics, movement, now) {
     return "FALL";
   }
 
-  const recent = movementHistory.filter(item => now - item.time <= 1800);
-  const downwardSpeed = movement ? movement.normalizedVerticalSpeed : 0;
-  const angleChangeNow = movement ? Math.abs(movement.torsoAngleChange) : 0;
-
-  // Keep an upright reference only while the person is actually upright.
-  // Do not update it while sitting, bending or lying down.
-  if (isUpright && tilt < 35) {
+  if (isUpright && tilt < 30) {
     lastStableUprightMetrics = metrics;
     lastStableUprightTime = now;
   }
-
-  let relativeHipDrop = 0;
-  if (lastStableUprightMetrics && lastStableUprightTime &&
-      now - lastStableUprightTime <= 12000) {
-    relativeHipDrop =
-      (metrics.hipCenterY - lastStableUprightMetrics.hipCenterY) /
-      Math.max(lastStableUprightMetrics.torsoLength, 1);
+  if (isSeated) {
+    lastStableSeatedMetrics = metrics;
+    lastStableSeatedTime = now;
   }
 
-  // Record a fast downward movement, but do not call it a fall by itself:
-  // sitting down also creates downward hip movement.
-  if (downwardSpeed > 0.90) recentRapidDescentTime = now;
+  // A camera that first sees a horizontal person has no evidence of how they
+  // reached that position. Hold UNKNOWN initially; only label RESTING after
+  // a sustained, stable observation window without descent evidence.
+  if (isHorizontal) {
+    if (initialHorizontalSince === null) initialHorizontalSince = now;
+    const horizontalMotion = movement &&
+      (Math.abs(movement.normalizedVerticalSpeed) > 0.10 || angleChangeNow > 7);
+    if (horizontalMotion) initialHorizontalSince = now;
+    if (!horizontalRestRecognized && !observedMeaningfulMovement &&
+        now - initialHorizontalSince < 5000) {
+      return "UNKNOWN";
+    }
+    if (!horizontalRestRecognized && now - initialHorizontalSince >= 5000) {
+      horizontalRestRecognized = true;
+    }
+  } else {
+    initialHorizontalSince = null;
+    horizontalRestRecognized = false;
+  }
 
-  const hadRecentDescent =
-    recentRapidDescentTime !== null &&
+  if (downwardSpeed > 0.75) recentRapidDescentTime = now;
+  const hadRecentDescent = recentRapidDescentTime !== null &&
     now - recentRapidDescentTime <= 1800;
-
   const recentAngleExcursion = recent.length > 1
     ? Math.max(...recent.map(item => item.torsoAngle)) -
-      Math.min(...recent.map(item => item.torsoAngle))
-    : 0;
+      Math.min(...recent.map(item => item.torsoAngle)) : 0;
+  const recentHipRange = recent.length > 1
+    ? (Math.max(...recent.map(item => item.hipY)) -
+       Math.min(...recent.map(item => item.hipY))) /
+       Math.max(metrics.torsoLength, 1) : 0;
 
-  // Conservative fall verification:
-  // 1) recent rapid descent from an upright reference,
-  // 2) substantial hip drop,
-  // 3) large torso rotation,
-  // 4) final posture is horizontal, not a normal seated/bent-leg posture.
-  // Static lying on a bed and leaning back in a chair therefore do not
-  // independently trigger FALL.
-  const fallTransition =
-    !isSeated &&
-    isHorizontal &&
-    hadRecentDescent &&
-    relativeHipDrop >= 0.55 &&
-    (recentAngleExcursion >= 38 || angleChangeNow >= 32);
+  // Compare against the last stable upright OR seated reference. This allows
+  // detection of a possible seated-to-floor transition as well as standing falls.
+  let relativeDrop = 0;
+  let referenceAge = Infinity;
+  if (lastStableUprightMetrics && lastStableUprightTime) {
+    referenceAge = now - lastStableUprightTime;
+    if (referenceAge <= 12000) {
+      relativeDrop = Math.max(relativeDrop,
+        (metrics.hipCenterY - lastStableUprightMetrics.hipCenterY) /
+        Math.max(lastStableUprightMetrics.torsoLength, 1));
+    }
+  }
+  if (lastStableSeatedMetrics && lastStableSeatedTime) {
+    const age = now - lastStableSeatedTime;
+    if (age <= 8000) {
+      relativeDrop = Math.max(relativeDrop,
+        (metrics.hipCenterY - lastStableSeatedMetrics.hipCenterY) /
+        Math.max(lastStableSeatedMetrics.torsoLength, 1));
+    }
+    referenceAge = Math.min(referenceAge, age);
+  }
+
+  const fallTransition = hadRecentDescent && relativeDrop >= 0.42 &&
+    (recentAngleExcursion >= 32 || angleChangeNow >= 28) &&
+    (isHorizontal || (tilt >= 48 && recentHipRange >= 0.30));
 
   if (fallTransition) {
     if (fallCandidateStartTime === null) fallCandidateStartTime = now;
-    if (now - fallCandidateStartTime >= 1250) {
+    if (now - fallCandidateStartTime >= FALL_CONFIRMATION_MS) {
       fallConfirmed = true;
       fallRecoveryStartTime = null;
       return "FALL";
@@ -738,35 +808,38 @@ function classifyCondition(metrics, movement, now) {
     fallCandidateStartTime = null;
   }
 
-  // Ordinary sitting, cross-legged sitting, leaning while seated, and stable
-  // lying/resting are normal postures. Posture alone is never a fall.
-  if (isSeated || isHorizontal) {
+  // Controlled postures are NORMAL; static posture alone cannot prove a fall.
+  if (isSeated || isBending || isReclining || isUpright ||
+      (isHorizontal && horizontalRestRecognized)) {
+    // A dynamic disturbance is INSTABILITY only if it is followed by recovery
+    // toward a stable upright/seated posture rather than a sustained fall state.
+    const dynamicDisturbance = recentAngleExcursion >= 26 && recentHipRange >= 0.24;
+    const suddenLean = Math.abs(downwardSpeed) >= 0.85 && tilt >= 30 && !isSeated;
+    if (dynamicDisturbance || suddenLean) {
+      instabilityRecoveryStart = null;
+      return "INSTABILITY";
+    }
+    if (currentClassification === "INSTABILITY") {
+      if (instabilityRecoveryStart === null) instabilityRecoveryStart = now;
+      if (now - instabilityRecoveryStart < 900) return "INSTABILITY";
+      instabilityRecoveryStart = null;
+    }
     return "NORMAL";
   }
 
-  // Instability is reserved for unusual, dynamic movement while upright or
-  // transitioning; ordinary small adjustments and seated bending are ignored.
-  const recentHipRange = recent.length > 1
-    ? (Math.max(...recent.map(item => item.hipY)) -
-       Math.min(...recent.map(item => item.hipY))) /
-       Math.max(metrics.torsoLength, 1)
-    : 0;
-
-  const dynamicInstability =
-    (recentAngleExcursion >= 24 && recentHipRange >= 0.22) ||
-    (Math.abs(downwardSpeed) >= 0.95 && tilt >= 30 &&
-     !isSeated && !isHorizontal);
-
-  if (dynamicInstability) return "INSTABILITY";
-
-  // Clear stale descent evidence after the transition window.
+  if (isHorizontal || posture === "UNCLEAR") return "UNKNOWN";
   if (!hadRecentDescent) recentRapidDescentTime = null;
-
-  return "NORMAL";
+  return "WAITING";
 }
 
 function smoothClassification(next, now) {
   if (next === "FALL") return "FALL";
+  if (next === "UNKNOWN" || next === "WAITING") {
+    currentClassification = next;
+    pendingClassification = null;
+    pendingClassificationSince = 0;
+    return next;
+  }
   if (next === currentClassification) {
     pendingClassification = null;
     pendingClassificationSince = 0;
@@ -778,7 +851,13 @@ function smoothClassification(next, now) {
   if (pendingClassification !== next) {
     pendingClassification = next;
     pendingClassificationSince = now;
-    return currentClassification === "WAITING" ? next : currentClassification;
+    if (currentClassification === "WAITING") {
+      currentClassification = next;
+      pendingClassification = null;
+      pendingClassificationSince = 0;
+      return next;
+    }
+    return currentClassification;
   }
 
   if (now - pendingClassificationSince >= CLASSIFICATION_HOLD_MS) {
