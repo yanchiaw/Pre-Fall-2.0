@@ -881,6 +881,13 @@ function classifyCondition(metrics, movement, now) {
         lastStableUprightTime = isStanding ? now : lastStableUprightTime;
         lastStableSeatedMetrics = isSeated ? metrics : lastStableSeatedMetrics;
         lastStableSeatedTime = isSeated ? now : lastStableSeatedTime;
+        instabilityEventSince = null;
+        instabilityCandidateStart = null;
+        instabilityRecoveryStart = null;
+        fallCandidateStartTime = null;
+        recentRapidDescentTime = null;
+        movementHistory = [];
+        postureHistory = [];
         return "NORMAL";
       }
     } else {
@@ -946,24 +953,36 @@ function classifyCondition(metrics, movement, now) {
       return "FALL";
     }
 
-    const recovered = stableRecoveryPosture && relativeDrop < 0.22;
+    // A sustained, stable standing/seated posture means the person has
+    // recovered from the possible fall event. Do not keep INSTABILITY merely
+    // because the earlier descent was significant.
+    const recovered = stableRecoveryPosture;
     if (recovered) {
       if (fallEventRecoverySince === null) fallEventRecoverySince = now;
       if (now - fallEventRecoverySince >= 700) {
-        const significantDescent = fallEventPeakDrop >= 0.28;
         fallEventActive = false;
         fallEventStartedAt = 0;
         fallEventLastEvidenceAt = 0;
         fallEventRecoverySince = null;
         fallEventPeakDrop = 0;
         recentRapidDescentTime = null;
-        return significantDescent ? "INSTABILITY" : "NORMAL";
+        instabilityEventSince = null;
+        instabilityCandidateStart = null;
+        instabilityRecoveryStart = null;
+        fallCandidateStartTime = null;
+        // Discard the completed event's movement samples so they cannot
+        // trigger another classification after recovery.
+        movementHistory = [];
+        postureHistory = [];
+        return "NORMAL";
       }
     } else {
       fallEventRecoverySince = null;
     }
 
-    // Keep a possible fall event alive through temporary posture changes.
+    // Keep a possible fall event alive while descent/fall evidence continues.
+    // Once evidence expires, clear the candidate instead of preserving a
+    // stale INSTABILITY result.
     if (now - fallEventLastEvidenceAt <= 2200) return "INSTABILITY";
 
     fallEventActive = false;
@@ -972,6 +991,8 @@ function classifyCondition(metrics, movement, now) {
     fallEventRecoverySince = null;
     fallEventPeakDrop = 0;
     recentRapidDescentTime = null;
+    instabilityEventSince = null;
+    instabilityCandidateStart = null;
   }
 
   // INSTABILITY needs a sustained, coherent lean-and-drop pattern.
