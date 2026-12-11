@@ -73,6 +73,22 @@ button {
 <button onclick="startCamera()">START CAMERA</button>
 <button onclick="stopCamera()">STOP CAMERA</button>
 
+<section id="dataCollection" style="max-width:600px;margin:14px auto;padding:14px;background:#1B293B;border:1px solid #34465E;border-radius:12px;">
+  <h3 style="color:#45D6E8;margin-top:0;">LSTM DATA COLLECTION</h3>
+  <label for="activityLabel" style="display:block;margin:8px;">Activity label for this recording</label>
+  <select id="activityLabel" style="padding:10px;border-radius:7px;margin:5px;background:#fff;color:#111;">
+    <option value="NORMAL">NORMAL</option>
+    <option value="INSTABILITY">INSTABILITY</option>
+    <option value="FALL">FALL</option>
+  </select>
+  <div>
+    <button id="startRecordingButton" onclick="startDataRecording()" disabled>START RECORDING</button>
+    <button id="stopRecordingButton" onclick="stopDataRecording()" disabled>STOP RECORDING</button>
+  </div>
+  <p id="recordingStatus" style="color:#FFD166;margin-bottom:0;">Start the camera before recording.</p>
+  <p style="font-size:12px;color:#B7C4D6;">Each recording saves a video and a separate JSON file containing timestamped MoveNet keypoints and the selected activity label.</p>
+</section>
+
 <div id="cameraBox">
   <video id="video" autoplay playsinline muted></video>
   <canvas id="canvas"></canvas>
@@ -124,6 +140,19 @@ let lastTime = 0;
 let fps = 0;
 let lastSendTime = 0;
 const SEND_INTERVAL = 150;
+
+// LSTM data-collection state. Recording uses a canvas composite so the saved
+// video includes the live MoveNet skeleton without opening another camera UI.
+let mediaRecorder = null;
+let recordingChunks = [];
+let recordingStartedAt = 0;
+let recordingFrames = [];
+let recordingAnimationId = null;
+let recordingCanvas = null;
+let recordingContext = null;
+let recordingStream = null;
+let activeRecordingLabel = null;
+const RECORDING_FPS = 24;
 
 // Tracking and classification settings
 const KEYPOINT_MIN_SCORE = 0.25;
@@ -325,6 +354,9 @@ async function startCamera() {
     status.textContent = "AI ACTIVE";
     document.getElementById("diagReason").textContent =
       "Camera and MoveNet are ready. Waiting for pose frames...";
+    document.getElementById("startRecordingButton").disabled = false;
+    document.getElementById("recordingStatus").textContent =
+      "Ready. Choose an activity label, then start recording.";
     detectPose();
 
   } catch (error) {
@@ -489,6 +521,27 @@ async function detectPose() {
         const classification = classifyCondition(metrics, movement, now);
         currentClassification = smoothClassification(classification, now);
 
+        // Save labelled keypoint samples for LSTM training while data recording
+        // is active. Coordinates remain in the original camera-frame pixel space.
+        if (mediaRecorder && mediaRecorder.state === "recording") {
+          recordingFrames.push({
+            timestamp_ms: Math.round(now - recordingStartedAt),
+            label: activeRecordingLabel,
+            classification: currentClassification,
+            posture: currentPosture,
+            keypoints: {
+              left_shoulder: body.leftShoulder ? {x: body.leftShoulder.x, y: body.leftShoulder.y, score: body.leftShoulder.score} : null,
+              right_shoulder: body.rightShoulder ? {x: body.rightShoulder.x, y: body.rightShoulder.y, score: body.rightShoulder.score} : null,
+              left_hip: body.leftHip ? {x: body.leftHip.x, y: body.leftHip.y, score: body.leftHip.score} : null,
+              right_hip: body.rightHip ? {x: body.rightHip.x, y: body.rightHip.y, score: body.rightHip.score} : null,
+              left_knee: body.leftKnee ? {x: body.leftKnee.x, y: body.leftKnee.y, score: body.leftKnee.score} : null,
+              right_knee: body.rightKnee ? {x: body.rightKnee.x, y: body.rightKnee.y, score: body.rightKnee.score} : null,
+              left_ankle: body.leftAnkle ? {x: body.leftAnkle.x, y: body.leftAnkle.y, score: body.leftAnkle.score} : null,
+              right_ankle: body.rightAnkle ? {x: body.rightAnkle.x, y: body.rightAnkle.y, score: body.rightAnkle.score} : null
+            }
+          });
+        }
+
         document.getElementById("status").textContent = currentClassification;
         document.getElementById("posture").textContent = "Posture: " + currentPosture;
 
@@ -524,6 +577,152 @@ async function detectPose() {
 
   busy = false;
   if (running) animationId = requestAnimationFrame(detectPose);
+}
+
+
+function startDataRecording() {
+  if (!running || !stream) {
+    document.getElementById("recordingStatus").textContent =
+      "Start the camera and wait for AI ACTIVE before recording.";
+    return;
+  }
+  if (mediaRecorder && mediaRecorder.state === "recording") return;
+
+  const labelControl = document.getElementById("activityLabel");
+  activeRecordingLabel = labelControl.value;
+  recordingChunks = [];
+  recordingFrames = [];
+  recordingStartedAt = performance.now();
+
+  // Composite the camera preview and transparent skeleton canvas into one
+  // recording canvas. The live WebViewer display remains visible.
+  recordingCanvas = document.createElement("canvas");
+  recordingCanvas.width = video.videoWidth || 640;
+  recordingCanvas.height = video.videoHeight || 480;
+  recordingContext = recordingCanvas.getContext("2d");
+
+  const drawComposite = () => {
+    if (!recordingCanvas || !recordingContext ||
+        !mediaRecorder || mediaRecorder.state !== "recording") return;
+    recordingContext.drawImage(video, 0, 0, recordingCanvas.width, recordingCanvas.height);
+    recordingContext.drawImage(canvas, 0, 0, recordingCanvas.width, recordingCanvas.height);
+    recordingAnimationId = requestAnimationFrame(drawComposite);
+  };
+
+  recordingStream = recordingCanvas.captureStream(RECORDING_FPS);
+  const mimeCandidates = [
+    "video/webm;codecs=vp9",
+    "video/webm;codecs=vp8",
+    "video/webm"
+  ];
+  const supportedMime = mimeCandidates.find(type =>
+    window.MediaRecorder && MediaRecorder.isTypeSupported(type)
+  );
+
+  try {
+    mediaRecorder = supportedMime
+      ? new MediaRecorder(recordingStream, {mimeType: supportedMime})
+      : new MediaRecorder(recordingStream);
+  } catch (error) {
+    if (recordingStream) recordingStream.getTracks().forEach(track => track.stop());
+    recordingStream = null;
+    mediaRecorder = null;
+    document.getElementById("recordingStatus").textContent =
+      "Recording is unavailable in this WebView: " + error.message;
+    return;
+  }
+
+  mediaRecorder.ondataavailable = event => {
+    if (event.data && event.data.size > 0) recordingChunks.push(event.data);
+  };
+  mediaRecorder.onerror = event => {
+    document.getElementById("recordingStatus").textContent =
+      "Recording error: " + (event.error ? event.error.message : "unknown error");
+  };
+  mediaRecorder.onstop = saveRecordingFiles;
+
+  // Draw an initial frame before starting MediaRecorder.
+  recordingContext.drawImage(video, 0, 0, recordingCanvas.width, recordingCanvas.height);
+  recordingContext.drawImage(canvas, 0, 0, recordingCanvas.width, recordingCanvas.height);
+  mediaRecorder.start(250);
+  document.getElementById("startRecordingButton").disabled = true;
+  document.getElementById("stopRecordingButton").disabled = false;
+  labelControl.disabled = true;
+  document.getElementById("recordingStatus").textContent =
+    "RECORDING " + activeRecordingLabel + " — video and keypoints are being collected.";
+  drawComposite();
+}
+
+function stopDataRecording() {
+  if (!mediaRecorder || mediaRecorder.state !== "recording") return;
+  document.getElementById("stopRecordingButton").disabled = true;
+  document.getElementById("recordingStatus").textContent =
+    "Finishing video and keypoint files...";
+  if (recordingAnimationId !== null) {
+    cancelAnimationFrame(recordingAnimationId);
+    recordingAnimationId = null;
+  }
+  mediaRecorder.stop();
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function saveRecordingFiles() {
+  const safeLabel = (activeRecordingLabel || "DATA").toLowerCase();
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const videoType = mediaRecorder && mediaRecorder.mimeType
+    ? mediaRecorder.mimeType : "video/webm";
+  const videoBlob = new Blob(recordingChunks, {type: videoType});
+  const dataset = {
+    project: "Pre-Fall 2.0",
+    format_version: 1,
+    label: activeRecordingLabel,
+    recorded_at: new Date().toISOString(),
+    duration_ms: Math.round(performance.now() - recordingStartedAt),
+    frame_count: recordingFrames.length,
+    coordinate_space: "camera_video_pixels",
+    keypoint_names: [
+      "left_shoulder", "right_shoulder", "left_hip", "right_hip",
+      "left_knee", "right_knee", "left_ankle", "right_ankle"
+    ],
+    frames: recordingFrames
+  };
+  const jsonBlob = new Blob([JSON.stringify(dataset, null, 2)], {
+    type: "application/json"
+  });
+
+  if (videoBlob.size > 0) {
+    downloadBlob(videoBlob, "prefall_" + safeLabel + "_" + stamp + ".webm");
+  }
+  if (recordingFrames.length > 0) {
+    downloadBlob(jsonBlob, "prefall_" + safeLabel + "_" + stamp + "_keypoints.json");
+  }
+
+  if (recordingStream) {
+    recordingStream.getTracks().forEach(track => track.stop());
+    recordingStream = null;
+  }
+  mediaRecorder = null;
+  recordingCanvas = null;
+  recordingContext = null;
+  recordingChunks = [];
+  activeRecordingLabel = null;
+  document.getElementById("startRecordingButton").disabled = !running;
+  document.getElementById("stopRecordingButton").disabled = true;
+  document.getElementById("activityLabel").disabled = false;
+  document.getElementById("recordingStatus").textContent =
+    "Saved video and " + recordingFrames.length +
+    " keypoint frames. Check your device's Downloads folder.";
+  recordingFrames = [];
 }
 
 function drawSkeleton(points) {
@@ -1170,6 +1369,9 @@ function handleNoPerson(now) {
 }
 
 function stopCamera() {
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    stopDataRecording();
+  }
   running = false;
   starting = false;
   busy = false;
@@ -1188,6 +1390,8 @@ function stopCamera() {
   }
 
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  document.getElementById("startRecordingButton").disabled = true;
+  document.getElementById("stopRecordingButton").disabled = true;
   document.getElementById("status").textContent = "CAMERA STOPPED";
   document.getElementById("posture").textContent = "Posture: --";
   document.getElementById("diagReason").textContent =
